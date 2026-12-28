@@ -8,6 +8,7 @@ const STATUS_MAP = {
   rfq_sent: { label: 'RFQs enviados', bg: '#E6EEFB', color: 'var(--accent-primary)' },
   responses_received: { label: 'Respuestas recibidas', bg: '#E6EEFB', color: 'var(--accent-primary)' },
   analysis_ready: { label: 'Análisis listo', bg: 'var(--success-bg)', color: 'var(--success-text)' },
+  quoted: { label: 'Cotizado', bg: '#FFF4E5', color: '#B36B00' },
   sold: { label: 'Vendida', bg: 'var(--success-bg)', color: 'var(--success-text)' },
   cancelled: { label: 'Cancelada', bg: 'var(--alert-bg)', color: 'var(--alert-text)' },
 };
@@ -34,6 +35,29 @@ function isoWeekStart(d) {
   date.setDate(date.getDate() - day);
   date.setHours(0, 0, 0, 0);
   return date;
+}
+
+// Supabase devuelve maximo 1000 renglones por consulta. Esta funcion pide
+// pagina por pagina hasta traer todo, para que las metricas no se corten
+// cuando crezca el numero de cotizaciones. `buildQuery` debe devolver una
+// consulta NUEVA cada vez y con un orden estable.
+async function fetchAllRows(buildQuery) {
+  const pageSize = 1000;
+  let all = [];
+  for (let from = 0; ; from += pageSize) {
+    const { data, error } = await buildQuery().range(from, from + pageSize - 1);
+    if (error) return { data: null, error };
+    all = all.concat(data || []);
+    if (!data || data.length < pageSize) break;
+  }
+  return { data: all, error: null };
+}
+
+function topItems(counts, labels, limit) {
+  return Object.entries(counts)
+    .map(([key, count]) => ({ label: labels[key] || key, count }))
+    .sort((a, b) => b.count - a.count || String(a.label).localeCompare(String(b.label), 'es'))
+    .slice(0, limit);
 }
 
 const TabBar = ({ tab, setTab }) => (
@@ -68,7 +92,7 @@ const StatCard = ({ label, value }) => (
   </div>
 );
 
-const BarList = ({ title, items, color }) => {
+const BarList = ({ title, items, color, emptyText }) => {
   const max = Math.max(...items.map(i => i.count), 1);
   return (
     <div style={{
@@ -77,7 +101,7 @@ const BarList = ({ title, items, color }) => {
     }}>
       <div style={{ fontSize: '14px', fontWeight: 700, color: 'var(--text-primary)' }}>{title}</div>
       {items.length === 0 ? (
-        <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>Sin datos todavía.</div>
+        <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>{emptyText || 'Sin datos todavía.'}</div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
           {items.map(item => (
@@ -110,7 +134,7 @@ const Select = ({ value, onChange, options, placeholder }) => (
 
 const PRow = ({ header, cols }) => (
   <div style={{
-    display: 'grid', gridTemplateColumns: '1.4fr 1.4fr 1fr 1fr 1.1fr',
+    display: 'grid', gridTemplateColumns: '1.4fr 1.4fr 1fr 1.3fr 1.1fr',
     padding: header ? '12px 22px' : '14px 22px',
     background: '#FFFFFF',
     borderTop: header ? 'none' : '1px solid var(--border-card)',
@@ -129,20 +153,23 @@ export default function MetricsPage() {
   const [tab, setTab] = useState('Resumen de equipo');
   const [quotes, setQuotes] = useState([]);
   const [sellersById, setSellersById] = useState({});
-  const [rfqStats, setRfqStats] = useState({});
+  // Un renglon por carrier considerado en cada cotizacion (tabla quote_rfqs).
+  const [rfqRows, setRfqRows] = useState([]);
   const [loading, setLoading] = useState(true);
 
   const [filterSeller, setFilterSeller] = useState('');
   const [filterLane, setFilterLane] = useState('');
+  const [filterCarrier, setFilterCarrier] = useState('');
   const [panSeller, setPanSeller] = useState('');
   const [panLane, setPanLane] = useState('');
 
   useEffect(() => {
     async function load() {
-      const { data: quotesData, error } = await supabase
+      const { data: quotesData, error } = await fetchAllRows(() => supabase
         .from('quotes')
-        .select('id, quote_number, origin_city, destination_city, status, requested_by, created_at')
-        .order('created_at', { ascending: false });
+        .select('id, quote_number, origin_city, destination_city, status, requested_by, created_at, sell_price, sell_currency, selected_rfq_id')
+        .order('created_at', { ascending: false })
+        .order('id'));
 
       if (error || !quotesData) { setLoading(false); return; }
 
@@ -156,30 +183,15 @@ export default function MetricsPage() {
         (sellers || []).forEach(s => { names[s.id] = s.first_name; });
       }
 
-      const quoteIds = quotesData.map(q => q.id);
-      let rfqStatsByQuote = {};
-      if (quoteIds.length) {
-        const { data: rfqData } = await supabase
-          .from('quote_rfqs')
-          .select('quote_id, status, quoted_rate')
-          .in('quote_id', quoteIds);
-
-        (rfqData || []).forEach(r => {
-          if (!rfqStatsByQuote[r.quote_id]) {
-            rfqStatsByQuote[r.quote_id] = { contacted: 0, responded: 0, bestRate: null };
-          }
-          const stat = rfqStatsByQuote[r.quote_id];
-          stat.contacted += 1;
-          if (r.status === 'responded') {
-            stat.responded += 1;
-            if (r.quoted_rate && (!stat.bestRate || r.quoted_rate < stat.bestRate)) stat.bestRate = r.quoted_rate;
-          }
-        });
-      }
+      // Todos los carriers considerados del tenant (RLS ya limita al tenant).
+      const { data: rfqData } = await fetchAllRows(() => supabase
+        .from('quote_rfqs')
+        .select('id, quote_id, carrier_id, carriers(name)')
+        .order('id'));
 
       setQuotes(quotesData);
       setSellersById(names);
-      setRfqStats(rfqStatsByQuote);
+      setRfqRows(rfqData || []);
       setLoading(false);
     }
     load();
@@ -191,13 +203,33 @@ export default function MetricsPage() {
     return [...set].sort();
   }, [quotes]);
 
+  // Indices de carriers: por cotizacion, por id de renglon y por nombre.
+  const carrierIndex = useMemo(() => {
+    const byQuote = {};      // quote_id -> [{ rfqId, carrierId, name }]
+    const byRfqId = {};      // rfq id -> { carrierId, name }
+    const quoteIdsByName = {}; // nombre -> Set(quote_id)
+    rfqRows.forEach(r => {
+      const name = r.carriers?.name || 'Carrier';
+      const entry = { rfqId: r.id, carrierId: r.carrier_id, name };
+      if (!byQuote[r.quote_id]) byQuote[r.quote_id] = [];
+      byQuote[r.quote_id].push(entry);
+      byRfqId[r.id] = entry;
+      if (!quoteIdsByName[name]) quoteIdsByName[name] = new Set();
+      quoteIdsByName[name].add(r.quote_id);
+    });
+    return { byQuote, byRfqId, quoteIdsByName };
+  }, [rfqRows]);
+
+  const carrierOptions = useMemo(() => Object.keys(carrierIndex.quoteIdsByName).sort((a, b) => a.localeCompare(b, 'es')), [carrierIndex]);
+
   const filteredQuotes = useMemo(() => {
     return quotes.filter(q => {
       if (filterSeller && sellersById[q.requested_by] !== filterSeller) return false;
       if (filterLane && `${q.origin_city} → ${q.destination_city}` !== filterLane) return false;
+      if (filterCarrier && !carrierIndex.quoteIdsByName[filterCarrier]?.has(q.id)) return false;
       return true;
     });
-  }, [quotes, filterSeller, filterLane, sellersById]);
+  }, [quotes, filterSeller, filterLane, filterCarrier, sellersById, carrierIndex]);
 
   const bySeller = useMemo(() => {
     const counts = {};
@@ -216,6 +248,46 @@ export default function MetricsPage() {
     });
     return Object.entries(counts).map(([label, count]) => ({ label, count })).sort((a, b) => b.count - a.count).slice(0, 6);
   }, [quotes]);
+
+  // Carriers que mas veces aparecen como considerados en las cotizaciones.
+  const carriersMostConsidered = useMemo(() => {
+    const counts = {};
+    const labels = {};
+    rfqRows.forEach(r => {
+      counts[r.carrier_id] = (counts[r.carrier_id] || 0) + 1;
+      labels[r.carrier_id] = r.carriers?.name || 'Carrier';
+    });
+    return topItems(counts, labels, 8);
+  }, [rfqRows]);
+
+  // Carriers mas elegidos para armar la venta (cotizaciones con carrier elegido).
+  const carriersMostSelected = useMemo(() => {
+    const counts = {};
+    const labels = {};
+    quotes.forEach(q => {
+      if (!q.selected_rfq_id) return;
+      const entry = carrierIndex.byRfqId[q.selected_rfq_id];
+      if (!entry) return;
+      counts[entry.carrierId] = (counts[entry.carrierId] || 0) + 1;
+      labels[entry.carrierId] = entry.name;
+    });
+    return topItems(counts, labels, 8);
+  }, [quotes, carrierIndex]);
+
+  // Rutas que mas veces se cierran (cotizaciones marcadas como vendidas).
+  const lanesMostClosed = useMemo(() => {
+    const counts = {};
+    quotes.forEach(q => {
+      if (q.status !== 'sold') return;
+      const label = `${q.origin_city} → ${q.destination_city}`;
+      counts[label] = (counts[label] || 0) + 1;
+    });
+    return topItems(counts, {}, 6);
+  }, [quotes]);
+
+  const soldCount = useMemo(() => quotes.filter(q => q.status === 'sold').length, [quotes]);
+  const offeredCount = useMemo(() => quotes.filter(q => q.status === 'quoted' || q.status === 'sold').length, [quotes]);
+  const closeRate = offeredCount > 0 ? `${Math.round((soldCount / offeredCount) * 100)}%` : '—';
 
   const byWeek = useMemo(() => {
     const now = new Date();
@@ -243,8 +315,12 @@ export default function MetricsPage() {
         if (panLane && `${q.origin_city} → ${q.destination_city}` !== panLane) return false;
         return true;
       })
-      .map(q => ({ ...q, stats: rfqStats[q.id] || { contacted: 0, responded: 0, bestRate: null } }));
-  }, [quotes, panSeller, panLane, sellersById, rfqStats]);
+      .map(q => ({
+        ...q,
+        consideredCount: carrierIndex.byQuote[q.id]?.length || 0,
+        selectedCarrier: q.selected_rfq_id ? (carrierIndex.byRfqId[q.selected_rfq_id]?.name || null) : null,
+      }));
+  }, [quotes, panSeller, panLane, sellersById, carrierIndex]);
 
   return (
     <div>
@@ -273,7 +349,7 @@ export default function MetricsPage() {
             ) : (
               <div style={{ borderRadius: 'var(--radius-lg)', border: '1px solid var(--border-card)', overflow: 'hidden' }}>
                 <div style={{ overflowX: 'auto' }}>
-                <PRow header cols={['RFQ / Vendedor', 'Ruta', 'Carriers', 'Mejor tarifa', 'Estado']} />
+                <PRow header cols={['Cotización / Vendedor', 'Ruta', 'Carriers considerados', 'Venta', 'Estado']} />
                 {panoramaRows.map(q => {
                   const st = STATUS_MAP[q.status] || STATUS_MAP.pending;
                   return (
@@ -284,11 +360,16 @@ export default function MetricsPage() {
                       </div>,
                       <span key="lane">{q.origin_city} → {q.destination_city}</span>,
                       <span key="c" style={{ fontFamily: 'var(--mono)', color: 'var(--text-tertiary)' }}>
-                        {q.stats.responded}/{q.stats.contacted}
+                        {q.consideredCount}
                       </span>,
-                      <span key="rate" style={{ fontFamily: 'var(--mono)', color: q.stats.bestRate ? 'var(--success-text)' : 'var(--text-secondary)' }}>
-                        {q.stats.bestRate ? `$${q.stats.bestRate.toLocaleString()}` : '—'}
-                      </span>,
+                      <div key="sale">
+                        <div style={{ fontFamily: 'var(--mono)', color: q.sell_price != null ? 'var(--success-text)' : 'var(--text-secondary)' }}>
+                          {q.sell_price != null ? `$${Number(q.sell_price).toLocaleString()} ${q.sell_currency || 'MXN'}` : '—'}
+                        </div>
+                        {q.selectedCarrier && (
+                          <div style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>{q.selectedCarrier}</div>
+                        )}
+                      </div>,
                       <span key="s" style={{
                         padding: '4px 10px', borderRadius: '20px', fontSize: '11px', fontWeight: 600,
                         background: st.bg, color: st.color,
@@ -311,10 +392,38 @@ export default function MetricsPage() {
             <StatCard label="Rutas únicas" value={laneOptions.length} />
           </div>
 
+          <div style={{ display: 'grid', gridTemplateColumns: 'var(--grid-3col)', gap: '20px' }}>
+            <StatCard label="Ofertadas al cliente" value={offeredCount} />
+            <StatCard label="Ventas cerradas" value={soldCount} />
+            <StatCard label="Tasa de cierre" value={closeRate} />
+          </div>
+
           <div style={{ display: 'grid', gridTemplateColumns: 'var(--grid-2col)', gap: '20px' }}>
             <BarList title="Cotizaciones por vendedor" items={bySeller} color={BAR_COLORS[0]} />
             <BarList title="Rutas más cotizadas" items={byLane} color={BAR_COLORS[1]} />
           </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'var(--grid-2col)', gap: '20px' }}>
+            <BarList
+              title="Carriers que más aparecen en cotizaciones"
+              items={carriersMostConsidered}
+              color={BAR_COLORS[0]}
+              emptyText="Sin datos todavía. Aparecen conforme se hacen cotizaciones."
+            />
+            <BarList
+              title="Carriers más seleccionados para vender"
+              items={carriersMostSelected}
+              color={BAR_COLORS[1]}
+              emptyText="Sin datos todavía. Se registra al armar una venta desde Pricing o Historial."
+            />
+          </div>
+
+          <BarList
+            title="Rutas que más se cierran"
+            items={lanesMostClosed}
+            color={BAR_COLORS[0]}
+            emptyText="Sin ventas cerradas todavía. Marca una cotización como vendida en Historial."
+          />
 
           <div style={{
             background: 'var(--bg-card)', border: '1px solid var(--border-card)', borderRadius: 'var(--radius-lg)',
@@ -322,16 +431,10 @@ export default function MetricsPage() {
           }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '14px' }}>
               <div style={{ fontSize: '14px', fontWeight: 700, color: 'var(--text-primary)' }}>Explorador de cotizaciones</div>
-              <div style={{ display: 'flex', gap: '10px' }}>
+              <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
                 <Select value={filterSeller} onChange={setFilterSeller} options={sellerOptions} placeholder="Vendedor" />
                 <Select value={filterLane} onChange={setFilterLane} options={laneOptions} placeholder="Ruta" />
-                <div title="Disponible próximamente" style={{
-                  height: '36px', padding: '0 14px', borderRadius: 'var(--radius-md)', background: 'var(--bg-panel)',
-                  border: '1px solid var(--border-input)', display: 'flex', alignItems: 'center',
-                  fontSize: '12px', color: 'var(--text-secondary)', opacity: 0.6, cursor: 'not-allowed',
-                }}>
-                  Carrier: Todos ▾
-                </div>
+                <Select value={filterCarrier} onChange={setFilterCarrier} options={carrierOptions} placeholder="Carrier" />
               </div>
             </div>
 
