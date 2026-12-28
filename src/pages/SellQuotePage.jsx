@@ -544,6 +544,38 @@ export default function SellQuotePage({ user, context, setActiveTab }) {
           status: 'quoted',
         })
         .eq('id', context.quoteId);
+
+      // Carrier elegido para esta venta: alimenta las metricas de carriers mas
+      // seleccionados y la referencia de "cotizacion anterior" por carrier.
+      // Va en una actualizacion aparte para que un fallo aqui nunca impida
+      // guardar la cotizacion de venta.
+      try {
+        let selectedRfqId = context.rfqId || null;
+        if (!selectedRfqId && context.carrierId) {
+          const { data: rfqRow } = await supabase
+            .from('quote_rfqs')
+            .select('id')
+            .eq('quote_id', context.quoteId)
+            .eq('carrier_id', context.carrierId)
+            .limit(1)
+            .maybeSingle();
+          selectedRfqId = rfqRow?.id || null;
+        }
+        if (selectedRfqId) {
+          const { error: selectError } = await supabase
+            .from('quotes')
+            .update({
+              selected_rfq_id: selectedRfqId,
+              selected_at: new Date().toISOString(),
+              selected_by: user?.tenantUserId || null,
+            })
+            .eq('id', context.quoteId);
+          if (selectError) console.error('No se pudo guardar el carrier elegido:', selectError);
+        }
+      } catch (e) {
+        console.error('Error guardando el carrier elegido:', e);
+      }
+
       setSaving(false);
       setSaved(true);
     }
