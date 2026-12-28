@@ -179,6 +179,7 @@ export default function SellQuotePage({ user, context, setActiveTab }) {
   const [marginPercent, setMarginPercent] = useState(0);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [carrierWarning, setCarrierWarning] = useState('');
   const [logoUrl, setLogoUrl] = useState(null);
   const [customTerms, setCustomTerms] = useState(null);
 
@@ -548,32 +549,45 @@ export default function SellQuotePage({ user, context, setActiveTab }) {
       // Carrier elegido para esta venta: alimenta las metricas de carriers mas
       // seleccionados y la referencia de "cotizacion anterior" por carrier.
       // Va en una actualizacion aparte para que un fallo aqui nunca impida
-      // guardar la cotizacion de venta.
+      // guardar la cotizacion de venta. Si no se puede guardar, se avisa en
+      // pantalla (antes solo iba a la consola y pasaba desapercibido).
+      setCarrierWarning('');
       try {
         let selectedRfqId = context.rfqId || null;
         if (!selectedRfqId && context.carrierId) {
-          const { data: rfqRow } = await supabase
+          const { data: rfqRow, error: rfqLookupError } = await supabase
             .from('quote_rfqs')
             .select('id')
             .eq('quote_id', context.quoteId)
             .eq('carrier_id', context.carrierId)
             .limit(1)
             .maybeSingle();
+          if (rfqLookupError) console.error('No se pudo buscar el registro del carrier:', rfqLookupError);
           selectedRfqId = rfqRow?.id || null;
         }
-        if (selectedRfqId) {
-          const { error: selectError } = await supabase
+        if (!selectedRfqId) {
+          console.warn('Carrier elegido sin identificar:', { rfqId: context.rfqId, carrierId: context.carrierId, quoteId: context.quoteId });
+          setCarrierWarning(`No se pudo identificar el carrier elegido (rfqId: ${context.rfqId || 'vacío'}, carrierId: ${context.carrierId || 'vacío'}). La cotización sí se guardó.`);
+        } else {
+          const { data: updatedRows, error: selectError } = await supabase
             .from('quotes')
             .update({
               selected_rfq_id: selectedRfqId,
               selected_at: new Date().toISOString(),
               selected_by: user?.tenantUserId || null,
             })
-            .eq('id', context.quoteId);
-          if (selectError) console.error('No se pudo guardar el carrier elegido:', selectError);
+            .eq('id', context.quoteId)
+            .select('id');
+          if (selectError) {
+            console.error('No se pudo guardar el carrier elegido:', selectError);
+            setCarrierWarning(`No se pudo guardar el carrier elegido: ${selectError.message}. La cotización sí se guardó.`);
+          } else if (!updatedRows || updatedRows.length === 0) {
+            setCarrierWarning('No se pudo guardar el carrier elegido (ninguna fila actualizada). La cotización sí se guardó.');
+          }
         }
       } catch (e) {
         console.error('Error guardando el carrier elegido:', e);
+        setCarrierWarning(`Error guardando el carrier elegido: ${e.message}. La cotización sí se guardó.`);
       }
 
       setSaving(false);
@@ -687,6 +701,11 @@ export default function SellQuotePage({ user, context, setActiveTab }) {
           {saved && (
             <div style={{ fontSize: '12px', color: 'var(--success-text)', textAlign: 'center' }}>
               Guardado en la cotización.
+            </div>
+          )}
+          {carrierWarning && (
+            <div style={{ fontSize: '12px', color: '#B36B00', textAlign: 'center' }}>
+              {carrierWarning}
             </div>
           )}
         </div>
