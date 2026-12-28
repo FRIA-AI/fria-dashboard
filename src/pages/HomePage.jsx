@@ -27,9 +27,14 @@ function timeAgo(iso) {
 
 const MONTH_LABELS = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
 
+// MXN primero, luego USD, luego otras (nunca se suman ni se convierten entre si).
+function currencyRank(c) {
+  return c === 'MXN' ? 0 : c === 'USD' ? 1 : 2;
+}
+
 export default function HomePage({ user }) {
   const [loading, setLoading] = useState(true);
-  const [stats, setStats] = useState({ thisMonth: null, closedCount: null, avgTime: null, accuracy: null });
+  const [stats, setStats] = useState({ thisMonth: null, closedCount: null, gmLines: null, accuracy: null });
   const [monthly, setMonthly] = useState([]);
   const [activity, setActivity] = useState([]);
   const [marketRoutes, setMarketRoutes] = useState([]);
@@ -43,25 +48,12 @@ export default function HomePage({ user }) {
 
       const { data: quotesData } = await supabase
         .from('quotes')
-        .select('id, origin_city, destination_city, created_at, status')
+        .select('id, origin_city, destination_city, equipment_type, created_at, status, sell_margin_value, sell_currency, sell_pdf_generated_at')
         .eq('requested_by', user.tenantUserId)
         .gte('created_at', sixMonthsAgo.toISOString())
         .order('created_at', { ascending: false });
 
       const quotes = quotesData || [];
-      const quoteIds = quotes.map(q => q.id);
-
-      let rfqsByQuote = {};
-      if (quoteIds.length) {
-        const { data: rfqData } = await supabase
-          .from('quote_rfqs')
-          .select('quote_id, quoted_rate, status, responded_at')
-          .in('quote_id', quoteIds);
-        (rfqData || []).forEach(r => {
-          if (!rfqsByQuote[r.quote_id]) rfqsByQuote[r.quote_id] = [];
-          rfqsByQuote[r.quote_id].push(r);
-        });
-      }
 
       // Cotizaciones este mes (propias)
       const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
@@ -73,17 +65,28 @@ export default function HomePage({ user }) {
       // 'quoted' es solo que se genero el PDF de venta, no que ya cerro).
       const closedCount = thisMonthQuotes.filter(q => q.status === 'sold').length;
 
-      // Tiempo promedio hasta la primera respuesta, cotizaciones de este mes
-      let totalMinutes = 0, countWithResponse = 0;
-      thisMonthQuotes.forEach(q => {
-        const responded = (rfqsByQuote[q.id] || []).filter(r => r.status === 'responded' && r.responded_at);
-        if (responded.length) {
-          const first = responded.reduce((a, b) => new Date(a.responded_at) < new Date(b.responded_at) ? a : b);
-          totalMinutes += (new Date(first.responded_at) - new Date(q.created_at)) / 60000;
-          countWithResponse += 1;
-        }
-      });
-      const avgTime = countWithResponse ? totalMinutes / countWithResponse : null;
+      // GM estimado de este mes: suma del margen (sell_margin_value, monto fijo
+      // que se captura al armar la cotizacion de venta) de cada cotizacion de
+      // venta generada este mes -- se fecha por el dia en que se genero la
+      // cotizacion de venta (sell_pdf_generated_at), no por el dia en que se
+      // creo la solicitud, y cuenta tanto las ofertadas ('quoted') como las
+      // vendidas ('sold'): es una estimacion, no utilidad confirmada.
+      // Se suma por moneda -- MXN y USD nunca se mezclan ni se convierten.
+      const gmByCurrency = {};
+      quotes
+        .filter(q =>
+          (q.status === 'quoted' || q.status === 'sold')
+          && q.sell_margin_value != null
+          && q.sell_pdf_generated_at
+          && new Date(q.sell_pdf_generated_at) >= startOfMonth
+        )
+        .forEach(q => {
+          const cur = q.sell_currency || 'MXN';
+          gmByCurrency[cur] = (gmByCurrency[cur] || 0) + Number(q.sell_margin_value);
+        });
+      const gmLines = Object.entries(gmByCurrency)
+        .sort((a, b) => currencyRank(a[0]) - currencyRank(b[0]))
+        .map(([cur, amount]) => `$${Math.round(amount).toLocaleString()} ${cur}`);
 
       // Accuracy FRAI -- metrica global del modelo, no depende del tenant.
       // Solo se lee si is_publishable=true -- evita mostrar un numero poco
@@ -99,7 +102,7 @@ export default function HomePage({ user }) {
       setStats({
         thisMonth: thisMonthQuotes.length,
         closedCount,
-        avgTime,
+        gmLines: gmLines.length ? gmLines : null,
         accuracy,
       });
 
@@ -118,28 +121,35 @@ export default function HomePage({ user }) {
 
       // Actividad reciente -- ultimas cotizaciones propias
       setActivity(quotes.slice(0, 4).map(q => ({
-        title: 'Cotización enviada',
+        title: 'Cotización realizada',
         detail: `${q.origin_city} → ${q.destination_city} · ${timeAgo(q.created_at)}`,
       })));
 
-      // Tus rutas vs mercado -- mejor costo propio por ruta+equipo (ultimos
-      // 90 dias), comparado contra la mediana de FRAI de esa misma ruta.
+      // Tus rutas vs mercado -- las rutas que cotizaste en los ultimos 90 dias
+      // (ruta+equipo), con tu mejor costo vigente en Tarifarios para esa ruta,
+      // comparado contra la mediana de FRAI de esa misma ruta. FRAI esta en
+      // MXN, asi que solo se consideran tarifas en MXN.
       const ninetyDaysAgo = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 90);
-      const recentQuotes = quotes.filter(q => new Date(q.created_at) >= ninetyDaysAgo);
-      const byLane = {};
+      const recentQuotes = quotes.filter(q => new Date(q.created_at) >= ninetyDaysAgo && q.equipment_type);
+      const lanesSeen = {};
+      const candidateLanes = [];
       recentQuotes.forEach(q => {
         const key = `${q.origin_city}|${q.destination_city}|${q.equipment_type}`;
-        const rates = (rfqsByQuote[q.id] || [])
-          .filter(r => r.status === 'responded' && r.quoted_rate)
-          .map(r => Number(r.quoted_rate));
-        if (!rates.length) return;
-        const best = Math.min(...rates);
-        if (!byLane[key] || best < byLane[key].bestPrice) {
-          byLane[key] = { origin_city: q.origin_city, destination_city: q.destination_city, equipment_type: q.equipment_type, bestPrice: best };
-        }
+        if (lanesSeen[key] || candidateLanes.length >= 8) return;
+        lanesSeen[key] = true;
+        candidateLanes.push({ origin_city: q.origin_city, destination_city: q.destination_city, equipment_type: q.equipment_type });
       });
-      const topLanes = Object.values(byLane).slice(0, 5);
-      const withMarket = await Promise.all(topLanes.map(async lane => {
+      const lanesWithCost = (await Promise.all(candidateLanes.map(async lane => {
+        const { data: rateCards } = await supabase.rpc('search_rate_cards_normalized', {
+          p_origin: lane.origin_city, p_destination: lane.destination_city, p_equipment_type: lane.equipment_type,
+        });
+        const mxnRates = (rateCards || [])
+          .filter(r => (r.currency || 'MXN') === 'MXN' && r.base_rate != null)
+          .map(r => Number(r.base_rate));
+        if (!mxnRates.length) return null;
+        return { ...lane, bestPrice: Math.min(...mxnRates) };
+      }))).filter(Boolean).slice(0, 5);
+      const withMarket = await Promise.all(lanesWithCost.map(async lane => {
         const market = await fetchMarketRate(supabase, lane.origin_city, lane.destination_city, lane.equipment_type);
         return { ...lane, market };
       }));
@@ -157,7 +167,7 @@ export default function HomePage({ user }) {
   const STATS_DISPLAY = [
     { label: 'Cotizaciones este mes', value: stats.thisMonth ?? '—' },
     { label: 'Cotizaciones cerradas', value: stats.closedCount ?? '—', success: true },
-    { label: 'Tiempo promedio 1ª respuesta', value: stats.avgTime != null ? `${Math.round(stats.avgTime)} min` : '—' },
+    { label: 'GM estimado este mes', lines: stats.gmLines, success: true },
     { label: 'Accuracy FRAI', value: stats.accuracy != null ? `${stats.accuracy}%` : '—' },
   ];
 
@@ -185,12 +195,24 @@ export default function HomePage({ user }) {
                 <div style={{ fontSize: '11px', fontWeight: 600, letterSpacing: '.05em', textTransform: 'uppercase', color: 'var(--text-secondary)' }}>
                   {s.label}
                 </div>
-                <div style={{
-                  fontFamily: 'var(--mono)', fontSize: '28px', fontWeight: 700,
-                  color: s.success && s.value !== '—' ? 'var(--success-text)' : 'var(--text-primary)',
-                }}>
-                  {s.value}
-                </div>
+                {s.lines !== undefined ? (
+                  // Tarjeta con una linea por moneda (GM): nunca se mezclan MXN y USD.
+                  <div style={{
+                    fontFamily: 'var(--mono)', fontWeight: 700,
+                    fontSize: s.lines && s.lines.length > 1 ? '20px' : '28px',
+                    color: s.lines && s.success ? 'var(--success-text)' : 'var(--text-primary)',
+                    display: 'flex', flexDirection: 'column', gap: '2px',
+                  }}>
+                    {s.lines ? s.lines.map(line => <div key={line}>{line}</div>) : '—'}
+                  </div>
+                ) : (
+                  <div style={{
+                    fontFamily: 'var(--mono)', fontSize: '28px', fontWeight: 700,
+                    color: s.success && s.value !== '—' ? 'var(--success-text)' : 'var(--text-primary)',
+                  }}>
+                    {s.value}
+                  </div>
+                )}
               </Card>
             ))}
           </div>
@@ -224,7 +246,7 @@ export default function HomePage({ user }) {
             <Card style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
               <div style={{ fontSize: '15px', fontWeight: 700, color: 'var(--text-primary)' }}>Actividad reciente</div>
               {activity.length === 0 ? (
-                <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>Todavía no has enviado ninguna cotización.</div>
+                <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>Todavía no has hecho ninguna cotización.</div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
                   {activity.map((a, i) => (
