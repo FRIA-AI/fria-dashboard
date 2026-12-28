@@ -11,13 +11,6 @@ const STATUS_MAP = {
   cancelled: { label: 'Cancelada', bg: 'var(--alert-bg)', color: 'var(--alert-text)' },
 };
 
-const RFQ_STATUS_MAP = {
-  responded: { label: 'Cotizó', bg: 'var(--success-bg)', color: 'var(--success-text)' },
-  declined: { label: 'Rechazó', bg: 'var(--alert-bg)', color: 'var(--alert-text)' },
-  no_response: { label: 'Sin responder', bg: '#EEF1F8', color: 'var(--text-secondary)' },
-  sent: { label: 'Sin responder', bg: '#EEF1F8', color: 'var(--text-secondary)' },
-};
-
 function timeAgo(iso) {
   const mins = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
   if (mins < 1) return 'justo ahora';
@@ -54,7 +47,7 @@ const HistorialRow = ({ header, cols }) => (
 
 const DetalleRow = ({ header, cols }) => (
   <div style={{
-    display: 'grid', gridTemplateColumns: 'minmax(140px, 1.3fr) minmax(120px, 1fr) minmax(110px, 1fr) minmax(120px, 1fr) minmax(130px, 1fr) minmax(90px, 0.8fr) minmax(100px, 0.8fr) minmax(90px, 0.8fr)',
+    display: 'grid', gridTemplateColumns: 'minmax(160px, 1.4fr) minmax(110px, 0.9fr) minmax(140px, 1fr) minmax(130px, 1fr) minmax(110px, 0.9fr) minmax(110px, 0.8fr)',
     padding: header ? '12px 22px' : '14px 22px',
     background: '#FFFFFF',
     borderTop: header ? 'none' : '1px solid var(--border-card)',
@@ -71,8 +64,8 @@ const DetalleRow = ({ header, cols }) => (
 
 // Misma logica de referencia que RFQPage.jsx (tarifarios + cotizaciones
 // vendidas anteriores, match bidireccional en pares, tarifario > cotizacion
-// anterior por carrier) -- aqui se combina ademas con los RFQs reales que
-// SI se mandaron para esta cotizacion especifica.
+// anterior por carrier). En la version beta FRIA ya no pide tarifa a los
+// carriers: la tarifa de cada carrier considerado sale de aqui.
 async function fetchReferenceByCarrier(quoteId, originCity, destinationCity, equipmentType) {
   const today = new Date().toISOString().slice(0, 10);
   const twelveMonthsAgo = new Date();
@@ -155,7 +148,35 @@ async function fetchReferenceByCarrier(quoteId, originCity, destinationCity, equ
 const ORIGIN_BADGE = {
   tarifario: { label: 'Tarifario', bg: '#EEF1F8', color: 'var(--text-secondary)' },
   cotizacion_anterior: { label: 'Cotización anterior', bg: 'var(--info-bg)', color: 'var(--info-text)' },
+  // Solo cotizaciones viejas, de cuando FRIA todavia pedia tarifa por correo.
+  rfq: { label: 'Cotizó el carrier', bg: 'var(--success-bg)', color: 'var(--success-text)' },
 };
+
+// Tarifa efectiva de un carrier en esta cotizacion:
+// 1) respuesta real del carrier (solo cotizaciones viejas con RFQ por correo),
+// 2) tarifario vigente, 3) cotizacion anterior. Si no hay ninguna -> null
+// (se muestra en blanco con estatus "Sin tarifa").
+function effectiveRate(r) {
+  if (r.live?.status === 'responded' && r.live.quoted_rate) {
+    return {
+      source: 'rfq',
+      price: Number(r.live.quoted_rate),
+      currency: r.live.quoted_currency || 'MXN',
+      validUntil: r.live.valid_until || null,
+      others: [],
+    };
+  }
+  if (r.reference) {
+    return {
+      source: r.reference.source,
+      price: r.reference.price,
+      currency: r.reference.currency || 'MXN',
+      validUntil: r.reference.validUntil || null,
+      others: r.reference.others || [],
+    };
+  }
+  return null;
+}
 
 const DetalleRFQ = ({ quote, onBack, onSellQuote }) => {
   const [rows, setRows] = useState([]);
@@ -174,7 +195,7 @@ const DetalleRFQ = ({ quote, onBack, onSellQuote }) => {
     async function load() {
       const { data: liveRfqs, error } = await supabase
         .from('quote_rfqs')
-        .select('carrier_id, status, quoted_rate, quoted_currency, valid_until, transit_days, carrier_notes, carriers(name)')
+        .select('id, carrier_id, status, quoted_rate, quoted_currency, valid_until, transit_days, carrier_notes, carriers(name)')
         .eq('quote_id', quote.id);
       if (error) { setLoading(false); return; }
 
@@ -182,7 +203,7 @@ const DetalleRFQ = ({ quote, onBack, onSellQuote }) => {
         quote.id, quote.origin_city, quote.destination_city, quote.equipment_type
       );
 
-      // Nombres de carriers que solo vienen de la referencia (no tienen RFQ en vivo)
+      // Nombres de carriers que solo vienen de la referencia (cotizaciones viejas sin registro por carrier)
       const liveCarrierIds = new Set((liveRfqs || []).map(r => r.carrier_id));
       const onlyReferenceIds = Object.keys(referenceByCarrier).filter(id => !liveCarrierIds.has(id));
       let referenceNames = {};
@@ -204,7 +225,20 @@ const DetalleRFQ = ({ quote, onBack, onSellQuote }) => {
         live: null,
       }));
 
-      setRows([...liveRows, ...referenceOnlyRows]);
+      // Primero los que tienen tarifa (MXN antes que USD, de menor a mayor),
+      // al final los "Sin tarifa" en orden alfabetico.
+      const all = [...liveRows, ...referenceOnlyRows].map(r => ({ ...r, rate: effectiveRate(r) }));
+      all.sort((a, b) => {
+        if (a.rate && !b.rate) return -1;
+        if (!a.rate && b.rate) return 1;
+        if (a.rate && b.rate) {
+          const byCurrency = currencyRank(a.rate.currency) - currencyRank(b.rate.currency);
+          return byCurrency !== 0 ? byCurrency : a.rate.price - b.rate.price;
+        }
+        return String(a.name).localeCompare(String(b.name), 'es');
+      });
+
+      setRows(all);
       setLoading(false);
     }
     load();
@@ -271,77 +305,68 @@ const DetalleRFQ = ({ quote, onBack, onSellQuote }) => {
 
       {loading ? (
         <div style={{ fontSize: '13px', color: 'var(--text-secondary)' }}>Cargando…</div>
+      ) : rows.length === 0 ? (
+        <div style={{
+          background: 'var(--bg-card)', border: '1px solid var(--border-card)', borderRadius: 'var(--radius-lg)',
+          padding: '48px', textAlign: 'center', fontSize: '13px', color: 'var(--text-secondary)',
+        }}>
+          No hay carriers registrados para esta cotización.
+        </div>
       ) : (
         <div style={{ borderRadius: 'var(--radius-lg)', border: '1px solid var(--border-card)', overflow: 'hidden' }}>
           <div style={{ overflowX: 'auto' }}>
-          <DetalleRow header cols={['Carrier', 'Origen', 'Tarifa referencia', 'RFQ', 'Tarifa cotizada', 'Tránsito', 'Vigencia', '']} />
+          <DetalleRow header cols={['Carrier', 'Estatus', 'Fuente', 'Tarifa', 'Vigencia', '']} />
           {rows.map((r, i) => {
-            const originBadge = r.reference ? ORIGIN_BADGE[r.reference.source] : null;
-            const liveStatus = r.live ? (RFQ_STATUS_MAP[r.live.status] || RFQ_STATUS_MAP.sent) : null;
-            const bestPrice = r.live?.status === 'responded' && r.live.quoted_rate ? Number(r.live.quoted_rate) : r.reference?.price ?? null;
-            const bestCarrierName = r.name;
-            // La vigencia debe corresponder a la misma tarifa que se muestra/vende:
-            // si el carrier cotizo en vivo, solo cuenta SU vigencia (no la del tarifario).
-            const usesLiveRate = r.live?.status === 'responded' && !!r.live.quoted_rate;
-            const validityDate = usesLiveRate ? (r.live.valid_until || null) : (r.reference?.validUntil || null);
-            const validityIsReference = !usesLiveRate && !!r.reference?.validUntil;
+            const rate = r.rate;
+            const sourceBadge = rate ? ORIGIN_BADGE[rate.source] : null;
             const carrierNotes = r.live?.carrier_notes ? String(r.live.carrier_notes).trim() : '';
+            const validityIsReference = !!rate && rate.source !== 'rfq' && !!rate.validUntil;
             return (
               <div key={i}>
               <DetalleRow cols={[
                 <span key="name" style={{ fontWeight: 600 }}>{r.name}</span>,
-                <span key="origin">
-                  {originBadge ? (
+                <span key="status" style={{
+                  padding: '4px 10px', borderRadius: '20px', fontSize: '11px', fontWeight: 600,
+                  background: rate ? 'var(--success-bg)' : '#EEF1F8',
+                  color: rate ? 'var(--success-text)' : 'var(--text-secondary)',
+                }}>{rate ? 'Con tarifa' : 'Sin tarifa'}</span>,
+                <span key="source">
+                  {sourceBadge ? (
                     <span style={{
                       padding: '4px 10px', borderRadius: '20px', fontSize: '11px', fontWeight: 600,
-                      background: originBadge.bg, color: originBadge.color,
-                    }}>{originBadge.label}</span>
-                  ) : <span style={{ color: 'var(--text-secondary)' }}>—</span>}
+                      background: sourceBadge.bg, color: sourceBadge.color,
+                    }}>{sourceBadge.label}</span>
+                  ) : null}
                 </span>,
-                <span key="refprice" style={{ fontFamily: 'var(--mono)', color: r.reference ? 'var(--text-primary)' : 'var(--text-secondary)' }}>
-                  {r.reference ? `$${r.reference.price.toLocaleString()} ${r.reference.currency || 'MXN'}` : '—'}
-                  {(r.reference?.others || []).map((o, k) => (
+                <span key="rate" style={{ fontFamily: 'var(--mono)', color: 'var(--text-primary)' }}>
+                  {rate ? `$${rate.price.toLocaleString()} ${rate.currency}` : ''}
+                  {(rate?.others || []).map((o, k) => (
                     <span key={k} style={{ display: 'block', fontSize: '11px', color: 'var(--text-secondary)' }}>
                       + ${o.price.toLocaleString()} {o.currency}
                     </span>
                   ))}
                 </span>,
-                <span key="live">
-                  {liveStatus ? (
-                    <span style={{
-                      padding: '4px 10px', borderRadius: '20px', fontSize: '11px', fontWeight: 600,
-                      background: liveStatus.bg, color: liveStatus.color,
-                    }}>{liveStatus.label}</span>
-                  ) : <span style={{ color: 'var(--text-secondary)' }}>No se envió</span>}
-                </span>,
-                <span key="liverate" style={{
-                  fontFamily: 'var(--mono)',
-                  color: r.live?.quoted_rate ? 'var(--success-text)' : 'var(--text-secondary)',
-                }}>
-                  {r.live?.quoted_rate ? `$${Number(r.live.quoted_rate).toLocaleString()} ${r.live.quoted_currency || ''}` : '—'}
-                </span>,
-                <span key="transit" style={{ color: r.live?.transit_days ? 'var(--text-primary)' : 'var(--text-secondary)' }}>
-                  {r.live?.transit_days ? `${r.live.transit_days} ${Number(r.live.transit_days) === 1 ? 'día' : 'días'}` : '—'}
-                </span>,
-                <span key="valid" style={{ color: validityDate ? 'var(--text-primary)' : 'var(--text-secondary)' }}>
-                  {validityDate ? (
+                <span key="valid" style={{ color: rate?.validUntil ? 'var(--text-primary)' : 'var(--text-secondary)' }}>
+                  {rate?.validUntil ? (
                     <>
-                      {validityDate}
+                      {rate.validUntil}
                       {validityIsReference && <span style={{ display: 'block', fontSize: '10px', color: 'var(--text-secondary)' }}>tarifario</span>}
                     </>
-                  ) : '—'}
+                  ) : ''}
                 </span>,
                 <span key="action">
-                  {bestPrice != null && onSellQuote && (
+                  {rate && onSellQuote && (
                     <button onClick={() => onSellQuote({
                       quoteNumber: quote.quote_number,
                       origin: quote.origin_city,
                       destination: quote.destination_city,
                       equipment: quote.equipment_type,
-                      carrierName: bestCarrierName,
-                      baseRate: bestPrice,
-                      currency: usesLiveRate ? (r.live.quoted_currency || 'MXN') : (r.reference?.currency || 'MXN'),
-                      validUntil: validityDate,
+                      carrierName: r.name,
+                      carrierId: r.carrierId,
+                      rfqId: r.live?.id || null,
+                      baseRate: rate.price,
+                      currency: rate.currency,
+                      validUntil: rate.validUntil,
                       transitDays: r.live?.transit_days || null,
                       quoteId: quote.id,
                       returnTo: 'history',
@@ -391,30 +416,7 @@ export default function HistoryPage({ user, onSellQuote }) {
 
       if (quotesError || !quotesData) { setLoading(false); return; }
 
-      const quoteIds = quotesData.map(q => q.id);
-      let ratesByQuote = {};
-
-      if (quoteIds.length) {
-        const { data: rfqData } = await supabase
-          .from('quote_rfqs')
-          .select('quote_id, quoted_rate, quoted_currency, status')
-          .in('quote_id', quoteIds)
-          .eq('status', 'responded');
-
-        // Mejor tarifa por cotizacion: se compara solo dentro de una misma
-        // moneda; si hay respuestas en varias, se muestra la de MXN primero.
-        (rfqData || []).forEach(r => {
-          if (!r.quoted_rate) return;
-          const currency = r.quoted_currency || 'MXN';
-          const current = ratesByQuote[r.quote_id];
-          const better = !current
-            || currencyRank(currency) < currencyRank(current.currency)
-            || (currency === current.currency && Number(r.quoted_rate) < Number(current.rate));
-          if (better) ratesByQuote[r.quote_id] = { rate: r.quoted_rate, currency };
-        });
-      }
-
-      setRows(quotesData.map(q => ({ ...q, bestRate: ratesByQuote[q.id]?.rate ?? null, bestRateCurrency: ratesByQuote[q.id]?.currency || null })));
+      setRows(quotesData);
       setLoading(false);
     }
     load();
@@ -441,7 +443,7 @@ export default function HistoryPage({ user, onSellQuote }) {
       <input
         value={search}
         onChange={e => setSearch(e.target.value)}
-        placeholder="🔍 Buscar por ruta, mensaje o RFQ ID..."
+        placeholder="🔍 Buscar por ruta o número de cotización..."
         style={{
           height: '44px', maxWidth: '420px', borderRadius: 'var(--radius-md)',
           background: 'var(--bg-card)', border: '1px solid var(--border-input)',
@@ -457,12 +459,12 @@ export default function HistoryPage({ user, onSellQuote }) {
           background: 'var(--bg-card)', border: '1px solid var(--border-card)', borderRadius: 'var(--radius-lg)',
           padding: '48px', textAlign: 'center', fontSize: '13px', color: 'var(--text-secondary)',
         }}>
-          {search ? 'Sin resultados para esa búsqueda.' : 'Todavía no has enviado ninguna cotización.'}
+          {search ? 'Sin resultados para esa búsqueda.' : 'Todavía no has hecho ninguna cotización.'}
         </div>
       ) : (
         <div style={{ borderRadius: 'var(--radius-lg)', border: '1px solid var(--border-card)', overflow: 'hidden' }}>
           <div style={{ overflowX: 'auto' }}>
-          <HistorialRow header cols={['RFQ ID', 'Ruta', 'Equipo', 'Estado', 'Monto', 'Fecha', '']} />
+          <HistorialRow header cols={['Cotización', 'Ruta', 'Equipo', 'Estado', 'Monto vendido', 'Fecha', '']} />
           {filtered.map(q => {
             const st = STATUS_MAP[q.status] || STATUS_MAP.pending;
             const equipmentLabel = (q.equipment_type || '').replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
@@ -476,8 +478,8 @@ export default function HistoryPage({ user, onSellQuote }) {
                     padding: '4px 10px', borderRadius: '20px', fontSize: '11px', fontWeight: 600,
                     background: st.bg, color: st.color,
                   }}>{st.label}</span>,
-                  <span key="rate" style={{ fontFamily: 'var(--mono)', color: q.bestRate ? 'var(--success-text)' : 'var(--text-secondary)' }}>
-                    {q.bestRate ? `$${Number(q.bestRate).toLocaleString()} ${q.bestRateCurrency || 'MXN'}` : '—'}
+                  <span key="rate" style={{ fontFamily: 'var(--mono)', color: q.sell_price != null ? 'var(--success-text)' : 'var(--text-secondary)' }}>
+                    {q.sell_price != null ? `$${Number(q.sell_price).toLocaleString()} ${q.sell_currency || 'MXN'}` : '—'}
                   </span>,
                   <span key="date" style={{ color: 'var(--text-secondary)' }}>{timeAgo(q.created_at)}</span>,
                   <span key="chev" style={{ color: 'var(--accent-primary)' }}>›</span>,
