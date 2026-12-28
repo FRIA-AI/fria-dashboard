@@ -31,7 +31,7 @@ function sleep(ms) {
 // Espera a que n8n cree la fila en `quotes` (INSERT Quote1) con los campos
 // ya normalizados por el LLM (origin_city/destination_city/equipment_type).
 // Esto pasa temprano en el flujo -- justo despues de UNA llamada al LLM, no
-// hace falta esperar a que termine todo el ciclo de contactar carriers.
+// hace falta esperar a que n8n termine de registrar los carriers considerados.
 async function fetchNormalizedQuote(rfqId) {
   for (let attempt = 0; attempt < 8; attempt++) {
     const { data, error } = await supabase
@@ -48,11 +48,9 @@ async function fetchNormalizedQuote(rfqId) {
   return null;
 }
 
-// Busca tarifarios y cotizaciones anteriores vendidas para esta ruta/equipo,
-// SIN esperar a que termine el ciclo de contacto en vivo a carriers (eso es
-// lo que hacia lenta la pantalla, y ademas no era confiable -- el webhook a veces
-// responde antes de que ese ciclo termine). Esto solo depende de datos que
-// YA existen en la base, por eso puede correr de inmediato.
+// Busca tarifarios y cotizaciones anteriores vendidas para esta ruta/equipo.
+// En la version beta FRIA ya no contacta carriers: toda la comparativa sale
+// de datos que YA existen en la base, por eso puede correr de inmediato.
 async function fetchComparison(quoteId, originCity, destinationCity, equipmentType) {
   console.log('[FRIA] Buscando comparativa para:', { quoteId, originCity, destinationCity, equipmentType });
 
@@ -142,6 +140,7 @@ async function fetchComparison(quoteId, originCity, destinationCity, equipmentTy
       return Object.values(bestRateCardByCarrier)
         .filter(rc => rc.carrier_id === carrierId)
         .map(rc => ({
+          carrierId,
           name: namesById[carrierId] || 'Carrier',
           price: Number(rc.base_rate),
           currency: rc.currency,
@@ -151,6 +150,7 @@ async function fetchComparison(quoteId, originCity, destinationCity, equipmentTy
     }
     const historical = bestHistoricalByCarrier[carrierId];
     return [{
+      carrierId,
       name: namesById[carrierId] || 'Carrier',
       price: Number(historical.sell_price),
       currency: historical.sell_currency || 'MXN',
@@ -237,9 +237,10 @@ export default function RFQPage({ user, onSellQuote, result, setResult }) {
     };
 
     try {
-      // El RFQ real (correos a carriers) se manda sin esperarlo -- eso es lo
-      // que hacia lenta la pantalla. Empezamos a buscar la fila normalizada
-      // de inmediato, en paralelo, no despues de que termine todo el flujo.
+      // La solicitud se manda a n8n sin esperarla (FRIA ya no contacta
+      // carriers: n8n solo normaliza la ruta, crea el numero de cotizacion y
+      // registra los carriers considerados). Empezamos a buscar la fila
+      // normalizada de inmediato, en paralelo.
       // Pasa por /api/trigger-rfq (en vez de llamar a n8n directo) para que
       // el secreto compartido se agregue del lado del servidor -- el
       // navegador nunca lo ve.
@@ -257,9 +258,8 @@ export default function RFQPage({ user, onSellQuote, result, setResult }) {
         console.error('[FRIA] El webhook falló o no respondió:', e);
       });
 
-      // Una vez que n8n normalizo origen/destino/equipo (el mismo LLM que usa
-      // para el correo), leemos esa fila real y buscamos tarifarios/
-      // cotizaciones anteriores -- sin esperar a que termine el envio en vivo.
+      // Una vez que n8n normalizo origen/destino/equipo, leemos esa fila real
+      // y buscamos tarifarios/cotizaciones anteriores.
       const normalized = await fetchNormalizedQuote(rfqId);
       const lane = normalized ? `${normalized.origin_city} → ${normalized.destination_city}` : null;
       const comparison = normalized
@@ -295,7 +295,7 @@ export default function RFQPage({ user, onSellQuote, result, setResult }) {
           Pídele una cotización a FRIA
         </div>
         <div style={{ fontSize: '14px', color: 'var(--text-secondary)' }}>
-          Describe la ruta y el equipo en lenguaje natural — FRIA arma el RFQ y contacta a los carriers.
+          Describe la ruta y el equipo en lenguaje natural — FRIA te muestra las tarifas de tus tarifarios y cotizaciones anteriores, y los carriers cercanos a la ruta.
         </div>
       </div>
 
@@ -352,7 +352,7 @@ export default function RFQPage({ user, onSellQuote, result, setResult }) {
             cursor: message.trim() && quota?.withinLimit !== false ? 'pointer' : 'not-allowed', fontFamily: 'var(--font)',
           }}
         >
-          {status === 'loading' ? 'Enviando…' : 'Enviar a FRIA'}
+          {status === 'loading' ? 'Cotizando…' : 'Cotizar con FRIA'}
         </button>
 
         <div style={{ fontSize: '12px', color: 'var(--text-secondary)', textAlign: 'center' }}>
@@ -366,7 +366,7 @@ export default function RFQPage({ user, onSellQuote, result, setResult }) {
 const SOURCE_BADGE = {
   cotizacion_anterior: { label: 'Cotización anterior', bg: 'var(--info-bg)', color: 'var(--info-text)' },
   tarifario: { label: 'Tarifario', bg: '#EEF1F8', color: 'var(--text-secondary)' },
-  sin_datos: { label: 'RFQ solicitado', bg: '#F5F5F5', color: 'var(--text-secondary)' },
+  sin_datos: { label: 'Sin tarifa', bg: '#F5F5F5', color: 'var(--text-secondary)' },
 };
 
 function ComparativaView({ result, hasMarketIntel, onNewQuote, onSellQuote }) {
@@ -381,6 +381,46 @@ function ComparativaView({ result, hasMarketIntel, onNewQuote, onSellQuote }) {
   const currenciesShown = Object.keys(cheapestByCurrency);
   const isCheapestOf = c => c.price != null && cheapestByCurrency[c.currency || 'MXN'] === c;
   const [market, setMarket] = useState(null); // null = cargando o sin dato para esta ruta+equipo
+  // Carriers cercanos a la ruta que n8n registro para esta cotizacion.
+  const [nearby, setNearby] = useState({ loading: true, rows: [] });
+
+  useEffect(() => {
+    let active = true;
+    async function loadNearby() {
+      const quoteId = result.normalized?.id;
+      if (!quoteId) { setNearby({ loading: false, rows: [] }); return; }
+
+      // n8n registra un renglon por carrier considerado y, al terminar, deja
+      // la cotizacion en un estado distinto de "pending". Se espera hasta ~18 s.
+      for (let attempt = 0; attempt < 12; attempt++) {
+        const { data: q } = await supabase.from('quotes').select('status').eq('id', quoteId).maybeSingle();
+        if (!active) return;
+        if (q && q.status !== 'pending') break;
+        await sleep(1500);
+      }
+      const { data, error } = await supabase
+        .from('quote_rfqs')
+        .select('carrier_id, carriers(name, contact_name, email, phone)')
+        .eq('quote_id', quoteId);
+      if (error) console.error('[FRIA] Error leyendo carriers considerados:', error);
+      if (active) setNearby({ loading: false, rows: data || [] });
+    }
+    loadNearby();
+    return () => { active = false; };
+  }, [result.normalized?.id]);
+
+  // Los que ya salen arriba con tarifa no se repiten; el resto queda "Sin tarifa".
+  const carriersWithRateIds = new Set(comparison.map(c => c.carrierId).filter(Boolean));
+  const withoutRate = nearby.rows
+    .filter(r => !carriersWithRateIds.has(r.carrier_id))
+    .map(r => ({
+      carrierId: r.carrier_id,
+      name: r.carriers?.name || 'Carrier',
+      contactName: r.carriers?.contact_name || '',
+      email: r.carriers?.email || '',
+      phone: r.carriers?.phone || '',
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name, 'es'));
 
   useEffect(() => {
     let active = true;
@@ -410,6 +450,7 @@ function ComparativaView({ result, hasMarketIntel, onNewQuote, onSellQuote }) {
       destination: result.normalized?.destination_city || '—',
       equipment: result.normalized?.equipment_type || null,
       carrierName: c.name,
+      carrierId: c.carrierId || null,
       baseRate: c.price || 0,
       currency: c.currency || 'MXN',
       validUntil: null,
@@ -426,7 +467,7 @@ function ComparativaView({ result, hasMarketIntel, onNewQuote, onSellQuote }) {
         padding: '18px 22px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px',
       }}>
         <div style={{ fontSize: '15px', fontWeight: 700, color: 'var(--text-primary)' }}>
-          {result.lane || 'Solicitud enviada'}
+          {result.lane || 'Cotización'}
           {result.normalized?.equipment_type && (
             <span style={{ fontWeight: 400, color: 'var(--text-secondary)' }}>
               {' · '}{result.normalized.equipment_type.replace(/_/g, ' ')}
@@ -448,7 +489,7 @@ function ComparativaView({ result, hasMarketIntel, onNewQuote, onSellQuote }) {
             </div>
           )}
           <div style={{ fontFamily: 'var(--mono)', fontSize: '12px', color: 'var(--text-secondary)' }}>
-            {result.rfqId} · enviado {timeAgo(new Date().toISOString())}
+            {result.rfqId}
           </div>
         </div>
       </div>
@@ -474,7 +515,7 @@ function ComparativaView({ result, hasMarketIntel, onNewQuote, onSellQuote }) {
           background: 'var(--bg-card)', border: '1px solid var(--border-card)', borderRadius: 'var(--radius-lg)',
           padding: '20px 22px', textAlign: 'center', fontSize: '13px', color: 'var(--text-secondary)',
         }}>
-          Sin tarifarios ni cotizaciones anteriores en esta ruta. RFQ enviado a los carriers en vivo — revisa este RFQ en Historial para ver las respuestas conforme lleguen.
+          Ningún carrier tiene tarifa para esta ruta y equipo en tus tarifarios ni en cotizaciones anteriores.
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
@@ -545,10 +586,55 @@ function ComparativaView({ result, hasMarketIntel, onNewQuote, onSellQuote }) {
             );
           })}
           <div style={{ fontSize: '11px', color: 'var(--text-secondary)', textAlign: 'center' }}>
-            Referencia de tarifarios y cotizaciones anteriores — elige el carrier con el que quieras armar la venta. El RFQ en vivo sigue en curso, revisa Historial para ver las respuestas reales conforme lleguen.
+            Referencia de tarifarios y cotizaciones anteriores — elige el carrier con el que quieras armar la venta.
           </div>
         </div>
       )}
+
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+        <div style={{ fontSize: '13px', fontWeight: 700, color: 'var(--text-primary)' }}>
+          Otros carriers cercanos a la ruta
+          {!nearby.loading && withoutRate.length > 0 && (
+            <span style={{ fontWeight: 400, color: 'var(--text-secondary)' }}> · {withoutRate.length} sin tarifa</span>
+          )}
+        </div>
+        {nearby.loading ? (
+          <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>Buscando carriers cercanos…</div>
+        ) : withoutRate.length === 0 ? (
+          <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
+            {nearby.rows.length === 0
+              ? 'No se encontraron carriers registrados cerca de esta ruta para este equipo.'
+              : 'Todos los carriers cercanos a la ruta ya tienen tarifa.'}
+          </div>
+        ) : (
+          withoutRate.map((r, i) => (
+            <div key={r.carrierId || i} style={{
+              display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px 16px',
+              padding: '14px 22px', borderRadius: 'var(--radius-lg)',
+              background: 'var(--bg-card)', border: '1px solid var(--border-card)',
+            }}>
+              <div style={{ flex: 1, minWidth: '200px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text-primary)' }}>{r.name}</span>
+                  <span style={{
+                    padding: '2px 8px', borderRadius: '10px', fontSize: '10px', fontWeight: 700,
+                    background: '#EEF1F8', color: 'var(--text-secondary)',
+                  }}>Sin tarifa</span>
+                </div>
+                {(r.contactName || r.phone || r.email) && (
+                  <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '3px', display: 'flex', flexWrap: 'wrap', gap: '4px 14px' }}>
+                    {r.contactName && <span>{r.contactName}</span>}
+                    {r.phone && <span>{r.phone}</span>}
+                    {r.email && (
+                      <a href={`mailto:${r.email}`} style={{ color: 'var(--accent-primary)', textDecoration: 'none' }}>{r.email}</a>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          ))
+        )}
+      </div>
 
       <div style={{ display: 'flex', gap: '12px' }}>
         <button onClick={onNewQuote} style={{
