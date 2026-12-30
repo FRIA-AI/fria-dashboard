@@ -2,6 +2,7 @@ import { useState, useEffect, useMemo } from 'react';
 import { supabase } from '../supabaseClient';
 import { cityLabel } from '../lib/cityLabels';
 import { fmtMarket } from '../lib/frai';
+import { fmtFecha, costoNota } from '../lib/costos';
 import {
   SourcesBadge, MarketStatCard, RangePositionBar, OptionsVsMedianBars, Phase2Frame,
 } from '../components/FraiWidgets';
@@ -66,22 +67,10 @@ export default function MarketIntelligencePage({ user }) {
       setMiPlan(plan);
       if (!plan || plan === 'none') { setLoading(false); return; }
 
-      // Ultima corrida de FRAI v2 (todas sus filas comparten created_at).
-      const { data: lastRun } = await supabase
-        .from('frai_index_values')
-        .select('created_at')
-        .eq('calc_version', 'v2')
-        .order('created_at', { ascending: false })
-        .limit(1);
-      const runAt = lastRun && lastRun[0] ? lastRun[0].created_at : null;
-      const { data: fraiData } = runAt
-        ? await supabase
-            .from('frai_index_values')
-            .select('origin_city, destination_city, equipment_type, currency, fx_rate, frai_value, projection_low, projection_high, sources, created_at')
-            .eq('calc_version', 'v2')
-            .eq('created_at', runAt)
-            .limit(1000)
-        : { data: [] };
+      // Ultima fila FRAI v2 de cada ruta+equipo (hasta 12 meses). Una ruta que hoy
+      // no tiene 3 datos vigentes sigue visible como mercado de REFERENCIA.
+      const { data: fraiData, error: fraiError } = await supabase.rpc('frai_mercado_rutas');
+      if (fraiError) console.error('[FRIA] Error en frai_mercado_rutas:', fraiError);
 
       const latestByLane = {};
       (fraiData || []).forEach(r => {
@@ -145,25 +134,30 @@ export default function MarketIntelligencePage({ user }) {
   useEffect(() => {
     async function loadOwn() {
       if (!selected || !user?.tenantId) { setOwnOptions([]); return; }
-      const { data, error } = await supabase.rpc('tarifas_vigentes_ruta', {
+      const { data, error } = await supabase.rpc('opciones_ruta', {
         p_tenant: user.tenantId,
         p_origin: selected.origin_city,
         p_destination: selected.destination_city,
         p_equipment: selected.equipment_type,
-        p_incluir_spot: true,
       });
-      if (error) { console.error('[FRIA] Error en tarifas_vigentes_ruta (MI):', error); setOwnOptions([]); return; }
+      if (error) { console.error('[FRIA] Error en opciones_ruta (MI):', error); setOwnOptions([]); return; }
       const cur = selected.currency || 'MXN';
-      // Solo tarifas en la misma moneda que el mercado de esta ruta.
-      setOwnOptions((data || [])
-        .filter(r => (r.moneda || 'MXN') === cur && r.tarifa != null)
-        .map(r => ({ name: r.carrier || 'Carrier', price: Number(r.tarifa) })));
+      // Misma moneda que el mercado. Si hay alguna vigente, solo vigentes; si no, referencias.
+      const enMoneda = (data || []).filter(r => (r.moneda || 'MXN') === cur && r.tarifa != null);
+      const estado = enMoneda.some(r => r.estado === 'vigente') ? 'vigente' : 'referencia';
+      setOwnOptions(enMoneda
+        .filter(r => r.estado === estado)
+        .map(r => ({ name: r.carrier || 'Carrier', price: Number(r.tarifa), estado: r.estado, hasta: r.hasta })));
     }
     loadOwn();
   }, [selectedOrigin, selectedDestination, selectedEquipment, allRoutes, user?.tenantId]);
 
   const bestOwnPrice = ownOptions.length ? Math.min(...ownOptions.map(o => o.price)) : null;
   const bestOwnCarrier = ownOptions.find(o => o.price === bestOwnPrice);
+  const ownNota = bestOwnCarrier
+    ? costoNota({ estado: bestOwnCarrier.estado, hasta: bestOwnCarrier.hasta, anio: Number(String(bestOwnCarrier.hasta).slice(0, 4)) })
+    : null;
+  const ownEsReferencia = ownOptions.length > 0 && ownOptions[0].estado === 'referencia';
   const pctVsMedian = useMemo(() => {
     if (bestOwnPrice == null || !selected?.frai_value) return null;
     return ((bestOwnPrice / Number(selected.frai_value)) - 1) * 100;
@@ -282,9 +276,15 @@ export default function MarketIntelligencePage({ user }) {
             {selected?.sources?.mxn_points > 0 && selected?.sources?.usd_points > 0
               ? ` · datos en la otra moneda convertidos a TC ${selected.fx_rate}` : ''}
           </span>
-          <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-            Actualizado {fmtDate(selected?.created_at)} · corre cada lunes
-          </span>
+          {selected?.es_referencia ? (
+            <span style={{ fontSize: '12px', fontWeight: 600, color: '#B36B00' }}>
+              Mercado de referencia al {fmtFecha(selected.calculado_al)} · hoy no hay suficientes tarifas vigentes en esta ruta
+            </span>
+          ) : (
+            <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
+              Actualizado {fmtDate(selected?.created_at)} · corre cada lunes
+            </span>
+          )}
         </div>
         <div style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
           Nunca se muestra de qué empresa viene cada dato.
@@ -304,9 +304,9 @@ export default function MarketIntelligencePage({ user }) {
           size={22}
         />
         <MarketStatCard
-          label="Tu mejor costo"
-          value={bestOwnPrice != null ? moneyExact(bestOwnPrice, selected?.currency) : 'Sin tarifas vigentes'}
-          sub={bestOwnCarrier ? `${bestOwnCarrier.name}${pctVsMedian != null ? ` · ${pctVsMedian < 0 ? '−' : '+'}${Math.abs(pctVsMedian).toFixed(1)}% vs mediana` : ''}` : null}
+          label={ownEsReferencia ? 'Tu mejor costo (referencia)' : 'Tu mejor costo'}
+          value={bestOwnPrice != null ? moneyExact(bestOwnPrice, selected?.currency) : 'Sin tarifas vigentes ni referencia reciente'}
+          sub={bestOwnCarrier ? `${bestOwnCarrier.name}${pctVsMedian != null ? ` · ${pctVsMedian < 0 ? '−' : '+'}${Math.abs(pctVsMedian).toFixed(1)}% vs mediana` : ''}${ownNota ? ` · ${ownNota.texto}` : ''}` : null}
           tone={bestOwnPrice != null ? 'success' : 'neutral'}
           size={bestOwnPrice != null ? 30 : 15}
         />
@@ -323,7 +323,7 @@ export default function MarketIntelligencePage({ user }) {
           />
           {ownOptions.length > 0 && (
             <div style={{ marginTop: '22px', paddingTop: '18px', borderTop: '1px solid var(--border-card)' }}>
-              <div style={{ fontSize: '13px', fontWeight: 700, marginBottom: '12px' }}>Tus opciones vs mediana</div>
+              <div style={{ fontSize: '13px', fontWeight: 700, marginBottom: '12px' }}>{ownEsReferencia ? 'Tus referencias (tarifas vencidas) vs mediana' : 'Tus opciones vs mediana'}</div>
               <OptionsVsMedianBars options={ownOptions} median={Number(selected.frai_value)} />
             </div>
           )}
