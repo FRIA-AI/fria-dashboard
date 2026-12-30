@@ -318,20 +318,32 @@ function ComparativaView({ result, hasMarketIntel, onNewQuote, onSellQuote }) {
       const quoteId = result.normalized?.id;
       if (!quoteId) { setNearby({ loading: false, rows: [] }); return; }
 
-      // n8n registra un renglon por carrier considerado y, al terminar, deja
-      // la cotizacion en un estado distinto de "pending". Se espera hasta ~18 s.
-      for (let attempt = 0; attempt < 12; attempt++) {
+      // n8n registra un renglon por carrier considerado (uno por uno) y, solo al
+      // terminar todos, deja la cotizacion en un estado distinto de "pending".
+      // Con muchos candidatos (10-15 carriers) eso tarda mas de 18 s, asi que se
+      // espera hasta ~75 s y los carriers se muestran a medida que aparecen.
+      const readRows = async () => {
+        const { data, error } = await supabase
+          .from('quote_rfqs')
+          .select('carrier_id, carriers(name, contact_name, email, phone)')
+          .eq('quote_id', quoteId);
+        if (error) console.error('[FRIA] Error leyendo carriers considerados:', error);
+        return data || [];
+      };
+      let finished = false;
+      for (let attempt = 0; attempt < 50 && !finished; attempt++) {
         const { data: q } = await supabase.from('quotes').select('status').eq('id', quoteId).maybeSingle();
         if (!active) return;
-        if (q && q.status !== 'pending') break;
-        await sleep(1500);
+        finished = !!q && q.status !== 'pending';
+        if (!finished) {
+          const partial = await readRows();
+          if (!active) return;
+          if (partial.length) setNearby({ loading: true, rows: partial });
+          await sleep(1500);
+        }
       }
-      const { data, error } = await supabase
-        .from('quote_rfqs')
-        .select('carrier_id, carriers(name, contact_name, email, phone)')
-        .eq('quote_id', quoteId);
-      if (error) console.error('[FRIA] Error leyendo carriers considerados:', error);
-      if (active) setNearby({ loading: false, rows: data || [] });
+      const rows = await readRows();
+      if (active) setNearby({ loading: false, rows });
     }
     loadNearby();
     return () => { active = false; };
