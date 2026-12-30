@@ -5,7 +5,7 @@ function equipLabel(e) {
   return (e || '').replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
 }
 
-function MiniCard({ label, value, tone }) {
+function MiniCard({ label, value, tone, note, noteWarn }) {
   const color = tone === 'success' ? 'var(--success-text)' : tone === 'accent' ? 'var(--accent-primary)' : 'var(--text-primary)';
   return (
     <div style={{
@@ -18,24 +18,46 @@ function MiniCard({ label, value, tone }) {
       <div style={{ fontFamily: 'var(--mono)', fontSize: '16px', fontWeight: 700, color, marginTop: '3px' }}>
         {value}
       </div>
+      {note && (
+        <div style={{ fontSize: '10px', lineHeight: 1.35, marginTop: '3px', color: noteWarn ? '#B36B00' : 'var(--text-secondary)' }}>
+          {note}
+        </div>
+      )}
     </div>
   );
 }
 
 // Renderiza las mini-tarjetas + aviso de fase 2 + pie de confidencialidad que
 // acompañan una respuesta del Chat cuando trae datos de mercado reales.
+// El modelo puede mandar el texto "null" en vez de null.
+const cleanNote = v => (v && String(v).toLowerCase() !== 'null' ? String(v) : null);
+
 function MarketDataBlock({ data, onChip }) {
   if (!data) return null;
+  const mercadoNota = cleanNote(data.mercado_nota);
+  const costoNota = cleanNote(data.costo_nota);
   const hasRoute = data.origin && data.destination;
 
   return (
     <div style={{ marginTop: '14px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
       <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
         {data.mediana != null && (
-          <MiniCard label="Mediana mercado" value={`$${Number(data.mediana).toLocaleString()}`} tone="accent" />
+          <MiniCard
+            label={mercadoNota ? 'Mercado de referencia' : 'Mediana mercado'}
+            value={`$${Number(data.mediana).toLocaleString()}`}
+            tone="accent"
+            note={mercadoNota}
+            noteWarn={!!mercadoNota}
+          />
         )}
         {data.tu_mejor_costo != null && (
-          <MiniCard label="Tu mejor costo" value={`$${Number(data.tu_mejor_costo).toLocaleString()}`} tone="success" />
+          <MiniCard
+            label={data.costo_referencia ? 'Tu mejor costo (referencia)' : 'Tu mejor costo'}
+            value={`$${Number(data.tu_mejor_costo).toLocaleString()}`}
+            tone="success"
+            note={costoNota}
+            noteWarn={!!data.costo_referencia}
+          />
         )}
         {(data.point_count != null || data.tenant_count != null) && (
           <MiniCard
