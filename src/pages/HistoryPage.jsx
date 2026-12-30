@@ -126,12 +126,12 @@ const ORIGIN_BADGE = {
 };
 
 // Tarifa efectiva de un carrier en esta cotizacion:
-// 1) respuesta real del carrier (solo cotizaciones viejas con RFQ por correo,
-//    que sirven como historial), 2) tarifa vigente hoy (misma fuente que
+// 1) respuesta real del carrier (is_test = false; las respuestas de prueba no
+//    cuentan), 2) tarifa vigente hoy (misma fuente que
 //    Pricing). Si no hay ninguna -> null ("Sin tarifa"); en ese caso la ultima
 //    tarifa vencida, si existe, se muestra aparte como referencia.
 function effectiveRate(r) {
-  if (r.live?.status === 'responded' && r.live.quoted_rate) {
+  if (r.live?.status === 'responded' && r.live.quoted_rate && r.live.is_test === false) {
     return {
       source: 'rfq',
       price: Number(r.live.quoted_rate),
@@ -170,7 +170,7 @@ const DetalleRFQ = ({ quote, tenantId, onBack, onSellQuote }) => {
     async function load() {
       const { data: liveRfqs, error } = await supabase
         .from('quote_rfqs')
-        .select('id, carrier_id, status, quoted_rate, quoted_currency, valid_until, transit_days, carrier_notes, carriers(name)')
+        .select('id, carrier_id, status, quoted_rate, quoted_currency, valid_until, transit_days, carrier_notes, is_test, carriers(name)')
         .eq('quote_id', quote.id);
       if (error) { setLoading(false); return; }
 
