@@ -48,118 +48,46 @@ async function fetchNormalizedQuote(rfqId) {
   return null;
 }
 
-// Busca tarifarios y cotizaciones anteriores vendidas para esta ruta/equipo.
-// En la version beta FRIA ya no contacta carriers: toda la comparativa sale
-// de datos que YA existen en la base, por eso puede correr de inmediato.
-async function fetchComparison(quoteId, originCity, destinationCity, equipmentType) {
-  console.log('[FRIA] Buscando comparativa para:', { quoteId, originCity, destinationCity, equipmentType });
-
-  const twelveMonthsAgo = new Date();
-  twelveMonthsAgo.setMonth(twelveMonthsAgo.getMonth() - 12);
-
-  // Tarifarios vigentes en esta ruta/equipo -- match bidireccional usando
-  // normalize_city() (misma funcion que ya usa FRAI), no ILIKE de texto
-  // crudo -- asi "Mexico City" y "Ciudad de Mexico" hacen match aunque no
-  // compartan ningun texto literal en comun.
-  const { data: rateCardsData, error: rateCardsError } = await supabase
-    .rpc('search_rate_cards_normalized', {
-      p_origin: originCity, p_destination: destinationCity, p_equipment_type: equipmentType,
-    });
-  if (rateCardsError) console.error('[FRIA] Error en rate_cards:', rateCardsError);
-  console.log('[FRIA] rate_cards encontrados:', rateCardsData);
-
-  // Cotizaciones vendidas anteriores en esta ruta/equipo, ultimos 12 meses
-  // (excluyendo la cotizacion recien creada, que todavia no tiene venta) --
-  // mismo criterio de normalize_city() que arriba.
-  const { data: historicalQuotes, error: historicalError } = await supabase
-    .rpc('search_historical_quotes_normalized', {
-      p_origin: originCity, p_destination: destinationCity, p_equipment_type: equipmentType,
-      p_exclude_quote_id: quoteId, p_since: twelveMonthsAgo.toISOString(),
-    });
-  if (historicalError) console.error('[FRIA] Error en quotes historicos:', historicalError);
-  console.log('[FRIA] cotizaciones vendidas encontradas:', historicalQuotes);
-
-  const rfqIds = (historicalQuotes || []).map(q => q.selected_rfq_id).filter(Boolean);
-  let carrierByRfqId = {};
-  if (rfqIds.length) {
-    const { data: winningRfqs, error: winningError } = await supabase
-      .from('quote_rfqs')
-      .select('id, carrier_id')
-      .in('id', rfqIds);
-    if (winningError) console.error('[FRIA] Error resolviendo carrier ganador:', winningError);
-    (winningRfqs || []).forEach(r => { carrierByRfqId[r.id] = r.carrier_id; });
-  }
-
-  const allCarrierIds = new Set([
-    ...(rateCardsData || []).map(r => r.carrier_id),
-    ...Object.values(carrierByRfqId),
-  ]);
-  if (allCarrierIds.size === 0) {
-    console.log('[FRIA] Sin tarifarios ni cotizaciones anteriores en esta ruta/equipo -- comparativa vacia.');
+// Tarifas VIGENTES para esta ruta/equipo. Una sola fuente de calculo para toda
+// la plataforma: la funcion tarifas_vigentes_ruta de la base de datos (la misma
+// que usara Chat, Home, Historial e Inteligencia de Mercado). Reglas:
+//  - clave por ciudad (no por estado), una tarifa por carrier y moneda (la mas barata);
+//  - solo tarifas activas y dentro de su vigencia; spot vale 30 dias si no trae vigencia;
+//  - el sentido contrario cuenta SOLO para portacontenedores desde/hacia
+//    Manzanillo, Veracruz, Altamira y Lazaro Cardenas;
+//  - una cotizacion anterior (precio de venta) NUNCA es un costo.
+async function fetchComparison(quoteId, tenantId, originCity, destinationCity, equipmentType) {
+  console.log('[FRIA] Buscando comparativa para:', { quoteId, tenantId, originCity, destinationCity, equipmentType });
+  if (!tenantId) {
+    console.error('[FRIA] Sin tenantId en el usuario -- no se puede buscar tarifas.');
     return [];
   }
 
-  const { data: carriersData, error: carriersError } = await supabase
-    .from('carriers')
-    .select('id, name')
-    .in('id', [...allCarrierIds]);
-  if (carriersError) console.error('[FRIA] Error obteniendo nombres de carriers:', carriersError);
-  const namesById = {};
-  (carriersData || []).forEach(c => { namesById[c.id] = c.name; });
-
-  // Tarifario mas barato por carrier Y moneda: un carrier puede tener
-  // tarifas en MXN y en USD para la misma ruta, y nunca se comparan entre si
-  // (no hay conversion de moneda).
-  const bestRateCardByCarrier = {};
-  (rateCardsData || []).forEach(r => {
-    const currency = r.currency || 'MXN';
-    const key = `${r.carrier_id}|${currency}`;
-    const current = bestRateCardByCarrier[key];
-    if (!current || Number(r.base_rate) < Number(current.base_rate)) {
-      bestRateCardByCarrier[key] = { ...r, currency };
-    }
+  const { data, error } = await supabase.rpc('tarifas_vigentes_ruta', {
+    p_tenant: tenantId,
+    p_origin: originCity,
+    p_destination: destinationCity,
+    p_equipment: equipmentType,
+    p_incluir_spot: true,
   });
-  const carriersWithRateCard = new Set((rateCardsData || []).map(r => r.carrier_id));
+  if (error) console.error('[FRIA] Error en tarifas_vigentes_ruta:', error);
+  console.log('[FRIA] tarifas vigentes encontradas:', data);
 
-  // Cotizacion vendida mas reciente por carrier
-  const bestHistoricalByCarrier = {};
-  (historicalQuotes || []).forEach(q => {
-    const carrierId = carrierByRfqId[q.selected_rfq_id];
-    if (!carrierId) return;
-    const current = bestHistoricalByCarrier[carrierId];
-    if (!current || new Date(q.created_at) > new Date(current.created_at)) {
-      bestHistoricalByCarrier[carrierId] = { ...q, carrier_id: carrierId };
-    }
-  });
-
-  // PRIORIDAD: el tarifario manda si existe para ese carrier. La cotizacion
-  // anterior solo se usa si el carrier NO tiene tarifario.
-  const result = [...allCarrierIds].flatMap(carrierId => {
-    if (carriersWithRateCard.has(carrierId)) {
-      // Una fila por cada moneda en la que el carrier tiene tarifario.
-      return Object.values(bestRateCardByCarrier)
-        .filter(rc => rc.carrier_id === carrierId)
-        .map(rc => ({
-          carrierId,
-          name: namesById[carrierId] || 'Carrier',
-          price: Number(rc.base_rate),
-          currency: rc.currency,
-          source: 'tarifario',
-          detail: rc.valid_until ? `Tarifario · vigente hasta ${rc.valid_until}` : 'Tarifario de referencia',
-        }));
-    }
-    const historical = bestHistoricalByCarrier[carrierId];
-    return [{
-      carrierId,
-      name: namesById[carrierId] || 'Carrier',
-      price: Number(historical.sell_price),
-      currency: historical.sell_currency || 'MXN',
-      source: 'cotizacion_anterior',
-      detail: `Sin tarifario · cotización anterior · ${timeAgo(historical.created_at)}`,
-    }];
+  const result = (data || []).map(r => {
+    const esSpot = r.tipo === 'spot';
+    const vigencia = r.vigente_hasta ? ` · vigente hasta ${r.vigente_hasta}` : '';
+    const sentido = r.sentido === 'reverso' ? ' · tarifa del sentido contrario (portacontenedores)' : '';
+    return {
+      carrierId: r.carrier_id,
+      name: r.carrier || 'Carrier',
+      price: Number(r.tarifa),
+      currency: r.moneda || 'MXN',
+      source: esSpot ? 'spot' : 'tarifario',
+      detail: `${esSpot ? 'Spot' : 'Tarifario'}${vigencia}${sentido}`,
+    };
   }).sort((a, b) => currencyRank(a.currency) - currencyRank(b.currency) || a.price - b.price);
 
-  console.log('[FRIA] Comparativa final (tarifario > cotización anterior, deduplicada por carrier):', result);
+  console.log('[FRIA] Comparativa final (tarifas vigentes, una por carrier y moneda):', result);
   return result;
 }
 
@@ -263,7 +191,7 @@ export default function RFQPage({ user, onSellQuote, result, setResult }) {
       const normalized = await fetchNormalizedQuote(rfqId);
       const lane = normalized ? `${normalized.origin_city} → ${normalized.destination_city}` : null;
       const comparison = normalized
-        ? await fetchComparison(normalized.id, normalized.origin_city, normalized.destination_city, normalized.equipment_type)
+        ? await fetchComparison(normalized.id, user.tenantId, normalized.origin_city, normalized.destination_city, normalized.equipment_type)
         : [];
 
       saveRFQ({
@@ -295,7 +223,7 @@ export default function RFQPage({ user, onSellQuote, result, setResult }) {
           Pídele una cotización a FRIA
         </div>
         <div style={{ fontSize: '14px', color: 'var(--text-secondary)' }}>
-          Describe la ruta y el equipo en lenguaje natural — FRIA te muestra las tarifas de tus tarifarios y cotizaciones anteriores, y los carriers cercanos a la ruta.
+          Describe la ruta y el equipo en lenguaje natural — FRIA te muestra las tarifas vigentes de tus carriers y los carriers cercanos a la ruta.
         </div>
       </div>
 
@@ -364,7 +292,7 @@ export default function RFQPage({ user, onSellQuote, result, setResult }) {
 }
 
 const SOURCE_BADGE = {
-  cotizacion_anterior: { label: 'Cotización anterior', bg: 'var(--info-bg)', color: 'var(--info-text)' },
+  spot: { label: 'Spot', bg: 'var(--info-bg)', color: 'var(--info-text)' },
   tarifario: { label: 'Tarifario', bg: '#EEF1F8', color: 'var(--text-secondary)' },
   sin_datos: { label: 'Sin tarifa', bg: '#F5F5F5', color: 'var(--text-secondary)' },
 };
@@ -515,7 +443,7 @@ function ComparativaView({ result, hasMarketIntel, onNewQuote, onSellQuote }) {
           background: 'var(--bg-card)', border: '1px solid var(--border-card)', borderRadius: 'var(--radius-lg)',
           padding: '20px 22px', textAlign: 'center', fontSize: '13px', color: 'var(--text-secondary)',
         }}>
-          Ningún carrier tiene tarifa para esta ruta y equipo en tus tarifarios ni en cotizaciones anteriores.
+          Ningún carrier tiene una tarifa vigente para esta ruta y equipo.
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
@@ -586,7 +514,7 @@ function ComparativaView({ result, hasMarketIntel, onNewQuote, onSellQuote }) {
             );
           })}
           <div style={{ fontSize: '11px', color: 'var(--text-secondary)', textAlign: 'center' }}>
-            Referencia de tarifarios y cotizaciones anteriores — elige el carrier con el que quieras armar la venta.
+            Tarifas vigentes de tus carriers — elige el carrier con el que quieras armar la venta.
           </div>
         </div>
       )}

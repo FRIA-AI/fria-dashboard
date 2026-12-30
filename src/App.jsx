@@ -65,7 +65,7 @@ export default function App() {
     }
     const { data: profile, error } = await supabase
       .from('tenant_users')
-      .select('id, first_name, last_name, role, email, tenants(plan)')
+      .select('id, tenant_id, first_name, last_name, role, email, tenants(plan)')
       .eq('auth_user_id', session.user.id)
       .single();
 
@@ -84,6 +84,7 @@ export default function App() {
       setUser({
         id: session.user.id,
         tenantUserId: profile.id,
+        tenantId: profile.tenant_id || null,
         name: `${profile.first_name} ${profile.last_name}`.trim(),
         email: profile.email,
         role: profile.role,
