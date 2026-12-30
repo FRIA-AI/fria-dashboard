@@ -1,6 +1,7 @@
 import { useState, useEffect, useMemo } from 'react';
 import { supabase } from '../supabaseClient';
 import { cityLabel } from '../lib/cityLabels';
+import { fmtMarket } from '../lib/frai';
 import {
   SourcesBadge, MarketStatCard, RangePositionBar, OptionsVsMedianBars, Phase2Frame,
 } from '../components/FraiWidgets';
@@ -19,7 +20,11 @@ function Card({ children, style }) {
 function equipLabel(e) {
   return (e || '').replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
 }
+// Cifras de mercado: enteros. Tarifas propias (tu mejor costo): tal cual.
 function money(v, cur) {
+  return `$${fmtMarket(v)}${cur && cur !== 'MXN' ? ' ' + cur : ''}`;
+}
+function moneyExact(v, cur) {
   return `$${Number(v).toLocaleString()}${cur && cur !== 'MXN' ? ' ' + cur : ''}`;
 }
 function fmtDate(iso) {
@@ -300,7 +305,7 @@ export default function MarketIntelligencePage({ user }) {
         />
         <MarketStatCard
           label="Tu mejor costo"
-          value={bestOwnPrice != null ? money(bestOwnPrice, selected?.currency) : 'Sin tarifas vigentes'}
+          value={bestOwnPrice != null ? moneyExact(bestOwnPrice, selected?.currency) : 'Sin tarifas vigentes'}
           sub={bestOwnCarrier ? `${bestOwnCarrier.name}${pctVsMedian != null ? ` · ${pctVsMedian < 0 ? '−' : '+'}${Math.abs(pctVsMedian).toFixed(1)}% vs mediana` : ''}` : null}
           tone={bestOwnPrice != null ? 'success' : 'neutral'}
           size={bestOwnPrice != null ? 30 : 15}

@@ -15,6 +15,13 @@ export async function fetchMarketRate(supabase, originCity, destinationCity, equ
   return Array.isArray(data) && data.length ? data[0] : null;
 }
 
+// Cifras de MERCADO (mediana y rango) se muestran en pesos/dolares enteros. Las
+// tarifas reales de los carriers NO se redondean: esas se usan para cotizar.
+export function fmtMarket(value) {
+  if (value == null || value === '') return '—';
+  return Math.round(Number(value)).toLocaleString();
+}
+
 // % de diferencia de un precio contra la mediana de mercado. Positivo =
 // arriba del mercado, negativo = abajo.
 // Solo compara cuando precio y mercado estan en la misma moneda.

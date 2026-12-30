@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { saveRFQ } from '../store';
 import { supabase } from '../supabaseClient';
-import { fetchMarketRate, pctVsMarket } from '../lib/frai';
+import { fetchMarketRate, pctVsMarket, fmtMarket } from '../lib/frai';
 import { VsMarketPill, SourcesBadge } from '../components/FraiWidgets';
 
 const EXAMPLES = [
@@ -423,7 +423,7 @@ function ComparativaView({ result, hasMarketIntel, onNewQuote, onSellQuote }) {
                 Mercado FRAI
               </span>
               <span style={{ fontFamily: 'var(--mono)', fontSize: '12px', fontWeight: 700, color: 'var(--text-primary)' }}>
-                ${Number(market.frai_value).toLocaleString()}{marketCur !== 'MXN' ? ` ${marketCur}` : ''}
+                ${fmtMarket(market.frai_value)}{marketCur !== 'MXN' ? ` ${marketCur}` : ''}
               </span>
             </div>
           )}
@@ -443,7 +443,7 @@ function ComparativaView({ result, hasMarketIntel, onNewQuote, onSellQuote }) {
             display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '11px', fontWeight: 700, flexShrink: 0,
           }}>!</span>
           <span style={{ fontSize: '12px', color: '#5A4413', lineHeight: 1.5 }}>
-            Uno o más carriers cotizaron más de 5% arriba de la mediana de mercado (${Number(market.frai_value).toLocaleString()}{marketCur !== 'MXN' ? ` ${marketCur}` : ''})
+            Uno o más carriers cotizaron más de 5% arriba de la mediana de mercado (${fmtMarket(market.frai_value)}{marketCur !== 'MXN' ? ` ${marketCur}` : ''})
             para esta ruta y equipo — con base en <SourcesBadge pointCount={market.sources?.point_count} tenantCount={market.sources?.tenant_count} />.
           </span>
         </div>

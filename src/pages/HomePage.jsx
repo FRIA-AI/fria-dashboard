@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { supabase } from '../supabaseClient';
-import { fetchMarketRate, pctVsMarket } from '../lib/frai';
+import { fetchMarketRate, pctVsMarket, fmtMarket } from '../lib/frai';
 import { VsMarketPill } from '../components/FraiWidgets';
 
 function Card({ children, style }) {
@@ -290,7 +290,7 @@ export default function HomePage({ user }) {
                     </div>
                     <div style={{ fontFamily: 'var(--mono)' }}>${r.bestPrice.toLocaleString()}</div>
                     <div style={{ fontFamily: 'var(--mono)', color: 'var(--text-secondary)' }}>
-                      {r.market ? `$${Number(r.market.frai_value).toLocaleString()}${r.market.currency && r.market.currency !== 'MXN' ? ' ' + r.market.currency : ''}` : '—'}
+                      {r.market ? `$${fmtMarket(r.market.frai_value)}${r.market.currency && r.market.currency !== 'MXN' ? ' ' + r.market.currency : ''}` : '—'}
                     </div>
                     <div><VsMarketPill pct={pct} /></div>
                     <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>

@@ -80,8 +80,8 @@ export function RangePositionBar({ low, median, high, markers = [] }) {
         ))}
       </div>
       <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '8px', fontFamily: 'var(--mono)', fontSize: '11px', color: 'var(--text-secondary)' }}>
-        <span>${Number(low).toLocaleString()}</span>
-        <span>${Number(high).toLocaleString()}</span>
+        <span>${Math.round(Number(low)).toLocaleString()}</span>
+        <span>${Math.round(Number(high)).toLocaleString()}</span>
       </div>
     </div>
   );
