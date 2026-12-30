@@ -1,5 +1,6 @@
 import { useState, useEffect, useMemo } from 'react';
 import { supabase } from '../supabaseClient';
+import { cityLabel } from '../lib/cityLabels';
 import {
   SourcesBadge, MarketStatCard, RangePositionBar, OptionsVsMedianBars, Phase2Frame,
 } from '../components/FraiWidgets';
@@ -18,8 +19,8 @@ function Card({ children, style }) {
 function equipLabel(e) {
   return (e || '').replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
 }
-function cityLabel(c) {
-  return (c || '').replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
+function money(v, cur) {
+  return `$${Number(v).toLocaleString()}${cur && cur !== 'MXN' ? ' ' + cur : ''}`;
 }
 function fmtDate(iso) {
   if (!iso) return '—';
@@ -50,7 +51,6 @@ export default function MarketIntelligencePage({ user }) {
   const [selectedOrigin, setSelectedOrigin] = useState('');
   const [selectedDestination, setSelectedDestination] = useState('');
   const [selectedEquipment, setSelectedEquipment] = useState('');
-  const [reliability, setReliability] = useState(null);
   const [ownOptions, setOwnOptions] = useState([]);
 
   useEffect(() => {
@@ -61,12 +61,22 @@ export default function MarketIntelligencePage({ user }) {
       setMiPlan(plan);
       if (!plan || plan === 'none') { setLoading(false); return; }
 
-      const { data: fraiData } = await supabase
+      // Ultima corrida de FRAI v2 (todas sus filas comparten created_at).
+      const { data: lastRun } = await supabase
         .from('frai_index_values')
-        .select('origin_city, destination_city, equipment_type, frai_value, projection_low, projection_high, sources, created_at')
-        .eq('calc_version', 'v1')
+        .select('created_at')
+        .eq('calc_version', 'v2')
         .order('created_at', { ascending: false })
-        .limit(1000);
+        .limit(1);
+      const runAt = lastRun && lastRun[0] ? lastRun[0].created_at : null;
+      const { data: fraiData } = runAt
+        ? await supabase
+            .from('frai_index_values')
+            .select('origin_city, destination_city, equipment_type, currency, fx_rate, frai_value, projection_low, projection_high, sources, created_at')
+            .eq('calc_version', 'v2')
+            .eq('created_at', runAt)
+            .limit(1000)
+        : { data: [] };
 
       const latestByLane = {};
       (fraiData || []).forEach(r => {
@@ -81,14 +91,6 @@ export default function MarketIntelligencePage({ user }) {
         setSelectedDestination(routes[0].destination_city);
         setSelectedEquipment(routes[0].equipment_type);
       }
-
-      const { data: rel } = await supabase
-        .from('frai_reliability')
-        .select('accuracy_rate_pct, mape_pct, quote_count, calculated_date')
-        .eq('is_publishable', true)
-        .order('calculated_at', { ascending: false })
-        .limit(1);
-      setReliability(rel && rel[0] ? rel[0] : null);
 
       setLoading(false);
     }
@@ -137,37 +139,23 @@ export default function MarketIntelligencePage({ user }) {
 
   useEffect(() => {
     async function loadOwn() {
-      if (!selected) { setOwnOptions([]); return; }
-      const { data: quotesData } = await supabase
-        .from('quotes')
-        .select('id, origin_city, destination_city, equipment_type')
-        .ilike('origin_city', `%${selected.origin_city}%`)
-        .ilike('destination_city', `%${selected.destination_city}%`)
-        .eq('equipment_type', selected.equipment_type)
-        .limit(50);
-      const quoteIds = (quotesData || []).map(q => q.id);
-      if (!quoteIds.length) { setOwnOptions([]); return; }
-
-      const { data: rfqData } = await supabase
-        .from('quote_rfqs')
-        .select('quote_id, quoted_rate, status, carrier_id, carriers(name)')
-        .in('quote_id', quoteIds)
-        .eq('status', 'responded')
-        .not('quoted_rate', 'is', null)
-        .order('responded_at', { ascending: false })
-        .limit(20);
-
-      const byCarrier = {};
-      (rfqData || []).forEach(r => {
-        const name = r.carriers?.name || 'Carrier';
-        if (!byCarrier[name] || Number(r.quoted_rate) < byCarrier[name].price) {
-          byCarrier[name] = { name, price: Number(r.quoted_rate) };
-        }
+      if (!selected || !user?.tenantId) { setOwnOptions([]); return; }
+      const { data, error } = await supabase.rpc('tarifas_vigentes_ruta', {
+        p_tenant: user.tenantId,
+        p_origin: selected.origin_city,
+        p_destination: selected.destination_city,
+        p_equipment: selected.equipment_type,
+        p_incluir_spot: true,
       });
-      setOwnOptions(Object.values(byCarrier));
+      if (error) { console.error('[FRIA] Error en tarifas_vigentes_ruta (MI):', error); setOwnOptions([]); return; }
+      const cur = selected.currency || 'MXN';
+      // Solo tarifas en la misma moneda que el mercado de esta ruta.
+      setOwnOptions((data || [])
+        .filter(r => (r.moneda || 'MXN') === cur && r.tarifa != null)
+        .map(r => ({ name: r.carrier || 'Carrier', price: Number(r.tarifa) })));
     }
     loadOwn();
-  }, [selectedOrigin, selectedDestination, selectedEquipment]);
+  }, [selectedOrigin, selectedDestination, selectedEquipment, allRoutes, user?.tenantId]);
 
   const bestOwnPrice = ownOptions.length ? Math.min(...ownOptions.map(o => o.price)) : null;
   const bestOwnCarrier = ownOptions.find(o => o.price === bestOwnPrice);
@@ -194,7 +182,7 @@ export default function MarketIntelligencePage({ user }) {
           </div>
           <div style={{ fontSize: '14px', color: 'var(--text-secondary)', maxWidth: '520px', lineHeight: 1.6 }}>
             Rango real de mercado por ruta y equipo, comparado contra tus propias cotizaciones — calculado con
-            tarifarios y respuestas de carriers de toda la red de FRIA.
+            tarifas vigentes de carriers de toda la red de FRIA.
           </div>
           <div style={{ display: 'grid', gridTemplateColumns: 'var(--grid-3col)', gap: '14px', width: '100%', marginTop: '10px' }}>
             {[
@@ -233,7 +221,7 @@ export default function MarketIntelligencePage({ user }) {
       <div style={{ padding: '48px var(--page-pad-x)', display: 'flex', flexDirection: 'column', gap: '20px' }}>
         <div style={{ fontSize: '22px', fontWeight: 700, color: 'var(--text-primary)' }}>Inteligencia de Mercado</div>
         <Card style={{ textAlign: 'center', padding: '48px', fontSize: '13px', color: 'var(--text-secondary)' }}>
-          Todavía no hay ninguna ruta con suficientes datos combinados (tarifarios + respuestas de carriers) para
+          Todavía no hay ninguna ruta con suficientes tarifas vigentes (mínimo 3) para
           publicar un rango de mercado. Esto se actualiza cada semana.
         </Card>
       </div>
@@ -284,14 +272,11 @@ export default function MarketIntelligencePage({ user }) {
       }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap' }}>
           <SourcesBadge pointCount={selected?.sources?.point_count} tenantCount={selected?.sources?.tenant_count} />
-          {reliability ? (
-            <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-              accuracy <strong style={{ color: 'var(--success-text)', fontFamily: 'var(--mono)' }}>{reliability.accuracy_rate_pct}%</strong>
-              {' '}· MAPE <strong style={{ fontFamily: 'var(--mono)', color: 'var(--text-primary)' }}>{reliability.mape_pct}%</strong>
-            </span>
-          ) : (
-            <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>Accuracy: <strong>Aún no</strong> — no publicable todavía</span>
-          )}
+          <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
+            Moneda <strong style={{ fontFamily: 'var(--mono)', color: 'var(--text-primary)' }}>{selected?.currency || '—'}</strong>
+            {selected?.sources?.mxn_points > 0 && selected?.sources?.usd_points > 0
+              ? ` · datos en la otra moneda convertidos a TC ${selected.fx_rate}` : ''}
+          </span>
           <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
             Actualizado {fmtDate(selected?.created_at)} · corre cada lunes
           </span>
@@ -304,18 +289,18 @@ export default function MarketIntelligencePage({ user }) {
       <div style={{ display: 'grid', gridTemplateColumns: 'var(--mi-hero-grid)', gap: '16px' }}>
         <MarketStatCard
           label="Mediana de mercado"
-          value={selected ? `$${Number(selected.frai_value).toLocaleString()}` : '—'}
+          value={selected ? money(selected.frai_value, selected.currency) : '—'}
           tone="accent"
         />
         <MarketStatCard
           label="Rango observado"
-          value={selected ? `$${Number(selected.projection_low).toLocaleString()} – $${Number(selected.projection_high).toLocaleString()}` : '—'}
+          value={selected ? `${money(selected.projection_low, selected.currency)} – ${money(selected.projection_high, selected.currency)}` : '—'}
           sub="P25–P75 es fase 2, hoy es mín–máx"
           size={22}
         />
         <MarketStatCard
           label="Tu mejor costo"
-          value={bestOwnPrice != null ? `$${bestOwnPrice.toLocaleString()}` : 'Sin cotizaciones propias'}
+          value={bestOwnPrice != null ? money(bestOwnPrice, selected?.currency) : 'Sin tarifas vigentes'}
           sub={bestOwnCarrier ? `${bestOwnCarrier.name}${pctVsMedian != null ? ` · ${pctVsMedian < 0 ? '−' : '+'}${Math.abs(pctVsMedian).toFixed(1)}% vs mediana` : ''}` : null}
           tone={bestOwnPrice != null ? 'success' : 'neutral'}
           size={bestOwnPrice != null ? 30 : 15}
@@ -363,10 +348,10 @@ export default function MarketIntelligencePage({ user }) {
             </span>,
             <span key="eq" style={{ color: 'var(--text-secondary)' }}>{equipLabel(r.equipment_type)}</span>,
             <span key="mkt" style={{ fontFamily: 'var(--mono)', fontWeight: 700, color: 'var(--accent-primary)' }}>
-              ${Number(r.frai_value).toLocaleString()}
+              {money(r.frai_value, r.currency)}
             </span>,
             <span key="range" style={{ fontFamily: 'var(--mono)', fontSize: '12px', color: 'var(--text-secondary)' }}>
-              ${Number(r.projection_low).toLocaleString()}–${Number(r.projection_high).toLocaleString()}
+              {money(r.projection_low, r.currency)}–{money(r.projection_high, r.currency)}
             </span>,
             <span key="pts" style={{ fontFamily: 'var(--mono)', fontSize: '12px' }}>{r.sources?.point_count ?? '—'}</span>,
             <span key="src" style={{ fontFamily: 'var(--mono)', fontSize: '12px' }}>{r.sources?.tenant_count ?? '—'}</span>,
@@ -377,7 +362,7 @@ export default function MarketIntelligencePage({ user }) {
       </div>
 
       <div style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
-        Calculado con tarifarios vigentes y respuestas reales de carriers de los últimos 6 meses, de toda la red de
+        Calculado con tarifas vigentes (tarifario y spot) de carriers, de toda la red de
         tenants de FRIA — nunca se muestra de qué empresa vino cada dato.
       </div>
     </div>
