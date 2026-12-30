@@ -1,10 +1,13 @@
 import { useState, useEffect } from 'react';
 import { supabase } from '../supabaseClient';
+import { fmtFecha } from '../lib/costos';
 
 const STATUS_MAP = {
   processed: { label: 'Procesado', bg: 'var(--success-bg)', color: 'var(--success-text)' },
   error: { label: 'Revisar', bg: 'var(--alert-bg)', color: 'var(--alert-text)' },
   pending: { label: 'Pendiente', bg: '#EEF1F8', color: 'var(--text-secondary)' },
+  expired: { label: 'Vencido', bg: '#FFF4E5', color: '#B36B00' },
+  scheduled: { label: 'Programado', bg: 'var(--info-bg)', color: 'var(--info-text)' },
 };
 
 function timeAgo(iso) {
@@ -75,24 +78,27 @@ export default function RateCardsPage({ user }) {
 
   async function loadRateCards() {
     setLoading(true);
-    // Agregado directo en la base via RPC -- antes traia TODAS las filas
-    // crudas al navegador y las agrupaba en JS, lo cual se topaba
-    // silenciosamente con el limite de 1000 filas de Supabase en cuanto
-    // rate_cards crecio mas alla de eso.
-    const { data, error } = await supabase.rpc('rate_cards_summary');
+    // Resumen por carrier directo en la base (funcion rate_cards_resumen, filtrada por
+    // tenant): tarifas vigentes / vencidas / programadas con la misma definicion de
+    // vigencia que Pricing, Historial, Home, Inteligencia de Mercado y el Chat.
+    if (!user?.tenantId) { setLoading(false); return; }
+    const { data, error } = await supabase.rpc('rate_cards_resumen', { p_tenant: user.tenantId });
 
-    if (error || !data) { setLoading(false); return; }
+    if (error || !data) { if (error) console.error('[FRIA] Error en rate_cards_resumen:', error); setLoading(false); return; }
 
     setRows(data.map(r => ({
       carrier: r.carrier_name || 'Sin carrier',
       total: Number(r.total),
+      vigentes: Number(r.vigentes),
+      vencidas: Number(r.vencidas),
+      programadas: Number(r.programadas),
       errors: Number(r.errors),
       lastDate: r.last_date,
     })));
     setLoading(false);
   }
 
-  useEffect(() => { loadRateCards(); }, []);
+  useEffect(() => { loadRateCards(); }, [user?.tenantId]);
 
   // Carriers activos para el selector de "a quien pertenece este tarifario",
   // incluyendo su(s) geografia(s) real(es) -- la geografia de la carga se
@@ -183,45 +189,37 @@ export default function RateCardsPage({ user }) {
 
   useEffect(() => {
     async function loadLanes() {
-      const { data: quotesData, error } = await supabase
-        .from('quotes')
-        .select('id, origin_city, destination_city, equipment_type');
-      if (error || !quotesData) { setLoadingLanes(false); return; }
-
-      const quoteIds = quotesData.map(q => q.id);
-      let ratesByQuote = {};
-      if (quoteIds.length) {
-        const { data: rfqData } = await supabase
-          .from('quote_rfqs')
-          .select('quote_id, quoted_rate, status')
-          .in('quote_id', quoteIds)
-          .eq('status', 'responded');
-        (rfqData || []).forEach(r => {
-          if (!r.quoted_rate) return;
-          if (!ratesByQuote[r.quote_id]) ratesByQuote[r.quote_id] = [];
-          ratesByQuote[r.quote_id].push(r.quoted_rate);
-        });
-      }
+      if (!user?.tenantId) { setLoadingLanes(false); return; }
+      // Mis rutas cotizadas + costo de mis carriers: vigente, o referencia (ultima tarifa
+      // vencida, hasta 12 meses). Misma fuente que Pricing e Historial; ya no lee
+      // respuestas de RFQs directamente.
+      const { data, error } = await supabase.rpc('rutas_resumen', { p_tenant: user.tenantId });
+      if (error || !data) { if (error) console.error('[FRIA] Error en rutas_resumen:', error); setLoadingLanes(false); return; }
 
       const grouped = {};
-      quotesData.forEach(q => {
-        const key = `${q.origin_city}|${q.destination_city}|${q.equipment_type}`;
+      data.forEach(r => {
+        const key = `${r.origen}|${r.destino}|${r.equipo}`;
         if (!grouped[key]) {
           grouped[key] = {
-            lane: `${q.origin_city} → ${q.destination_city}`,
-            equipment: (q.equipment_type || '').replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase()),
-            count: 0, rates: [],
+            lane: `${r.origen} → ${r.destino}`,
+            equipment: (r.equipo || '').replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase()),
+            count: Number(r.cotizaciones),
+            costos: [],
           };
         }
-        grouped[key].count += 1;
-        grouped[key].rates.push(...(ratesByQuote[q.id] || []));
+        if (r.estado !== 'sin_tarifa') {
+          grouped[key].costos.push({
+            estado: r.estado, moneda: r.moneda || 'MXN', carriers: Number(r.carriers),
+            min: Number(r.tarifa_min), max: Number(r.tarifa_max), hasta: r.hasta,
+          });
+        }
       });
 
       setLanes(Object.values(grouped).sort((a, b) => b.count - a.count));
       setLoadingLanes(false);
     }
     loadLanes();
-  }, []);
+  }, [user?.tenantId]);
 
   // Avisos de la carga exitosa: pueden llegar como arreglo de textos o como
   // numero/otro formato, asi que se normalizan a una lista de textos.
@@ -242,8 +240,9 @@ export default function RateCardsPage({ user }) {
               fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.6, background: 'var(--bg-card)',
               border: '1px solid var(--border-card)', borderRadius: 'var(--radius-lg)', padding: '14px 18px',
             }}>
-              Vista interna con lo observado por FRIA. Los benchmarks de mercado completos están en{' '}
-              <span style={{ color: 'var(--accent-primary)', fontWeight: 600 }}>Market Intelligence</span> (próximamente).
+              Tus rutas cotizadas y el costo de tus carriers: tarifa vigente o, si venció, su última tarifa como
+              {' '}<strong>referencia</strong> (hasta 12 meses). El mercado completo está en{' '}
+              <span style={{ color: 'var(--accent-primary)', fontWeight: 600 }}>Inteligencia de Mercado</span>.
             </div>
 
             {lanes.length === 0 ? (
@@ -256,15 +255,29 @@ export default function RateCardsPage({ user }) {
             ) : (
               <div style={{ borderRadius: 'var(--radius-lg)', border: '1px solid var(--border-card)', overflow: 'hidden' }}>
                 <div style={{ overflowX: 'auto' }}>
-                <TRow header cols={['Ruta', 'Equipo', '# Cotizaciones', 'Tarifa mín–máx observada']} widths="1.6fr 1fr 1fr 1.4fr" />
+                <TRow header cols={['Ruta', 'Equipo', '# Cotizaciones', 'Costo de tus carriers (mín–máx)']} widths="1.6fr 1fr 1fr 1.8fr" />
                 {lanes.map((l, i) => (
-                  <TRow key={i} widths="1.6fr 1fr 1fr 1.4fr" cols={[
+                  <TRow key={i} widths="1.6fr 1fr 1fr 1.8fr" cols={[
                     <span key="l" style={{ fontWeight: 600 }}>{l.lane}</span>,
                     <span key="e" style={{ color: 'var(--text-tertiary)' }}>{l.equipment || '—'}</span>,
                     <span key="c" style={{ fontFamily: 'var(--mono)' }}>{l.count}</span>,
-                    <span key="r" style={{ fontFamily: 'var(--mono)' }}>
-                      {l.rates.length ? `$${Math.min(...l.rates).toLocaleString()} – $${Math.max(...l.rates).toLocaleString()}` : '—'}
-                    </span>,
+                    <div key="r" style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      {l.costos.length === 0 ? (
+                        <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>Sin tarifa vigente ni referencia reciente</span>
+                      ) : l.costos.map((c, j) => (
+                        <div key={j}>
+                          <span style={{ fontFamily: 'var(--mono)' }}>
+                            {c.min === c.max ? `$${c.min.toLocaleString()}` : `$${c.min.toLocaleString()} – $${c.max.toLocaleString()}`}{' '}
+                            <span style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>{c.moneda}</span>
+                          </span>
+                          <div style={{ fontSize: '11px', color: c.estado === 'referencia' ? '#B36B00' : 'var(--text-secondary)' }}>
+                            {c.estado === 'referencia'
+                              ? `Referencia · venció ${fmtFecha(c.hasta)}`
+                              : `${c.carriers} carrier${c.carriers === 1 ? '' : 's'} vigente${c.carriers === 1 ? '' : 's'} · hasta ${fmtFecha(c.hasta)}`}
+                          </div>
+                        </div>
+                      ))}
+                    </div>,
                   ]} />
                 ))}
                 </div>
@@ -428,9 +441,13 @@ export default function RateCardsPage({ user }) {
           ) : (
             <div style={{ borderRadius: 'var(--radius-lg)', border: '1px solid var(--border-card)', overflow: 'hidden' }}>
               <div style={{ overflowX: 'auto' }}>
-              <TRow header cols={['Carrier', 'Rutas / errores', 'Estado', 'Cargado']} />
+              <TRow header cols={['Carrier', 'Tarifas', 'Estado', 'Cargado']} />
               {rows.map((r, i) => {
-                const st = r.errors > 0 ? STATUS_MAP.error : STATUS_MAP.processed;
+                const st = r.errors > 0 ? STATUS_MAP.error
+                  : r.vigentes > 0 ? STATUS_MAP.processed
+                  : r.vencidas > 0 ? STATUS_MAP.expired
+                  : r.programadas > 0 ? STATUS_MAP.scheduled
+                  : STATUS_MAP.pending;
                 return (
                   <TRow key={i} cols={[
                     <span key="c" style={{ fontWeight: 600 }}>{r.carrier}</span>,
@@ -438,7 +455,10 @@ export default function RateCardsPage({ user }) {
                       fontFamily: 'var(--mono)',
                       color: r.errors > 0 ? 'var(--alert-text)' : 'var(--text-primary)',
                     }}>
-                      {r.errors > 0 ? `${r.errors} errores` : `${r.total} rutas`}
+                      {r.errors > 0
+                        ? `${r.errors} errores`
+                        : [`${r.vigentes} vigentes`, r.vencidas > 0 ? `${r.vencidas} vencidas` : null, r.programadas > 0 ? `${r.programadas} programadas` : null]
+                            .filter(Boolean).join(' · ')}
                     </span>,
                     <span key="s" style={{
                       padding: '4px 10px', borderRadius: '20px', fontSize: '11px', fontWeight: 600,
