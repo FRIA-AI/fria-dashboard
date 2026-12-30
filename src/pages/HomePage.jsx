@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { supabase } from '../supabaseClient';
 import { fetchMarketRate, pctVsMarket, fmtMarket } from '../lib/frai';
+import { fetchMejorCosto, costoNota, mercadoNota } from '../lib/costos';
 import { VsMarketPill } from '../components/FraiWidgets';
 
 function Card({ children, style }) {
@@ -139,21 +140,14 @@ export default function HomePage({ user }) {
         lanesSeen[key] = true;
         candidateLanes.push({ origin_city: q.origin_city, destination_city: q.destination_city, equipment_type: q.equipment_type });
       });
-      // Mejor costo = el de la funcion unica tarifas_vigentes_ruta (la misma que
-      // Pricing e Historial): por ciudad, vigente hoy, una tarifa por carrier y moneda.
+      // Mejor costo = el de la funcion unica mejor_costo_ruta (la misma que Chat e
+      // Inteligencia de Mercado): vigente si existe; si no, la ultima tarifa vencida
+      // (hasta 12 meses) como REFERENCIA, siempre etiquetada. Solo MXN en esta tabla.
       const lanesWithCost = (await Promise.all(candidateLanes.map(async lane => {
-        if (!user.tenantId) return null;
-        const { data: tarifas, error: tarifasError } = await supabase.rpc('tarifas_vigentes_ruta', {
-          p_tenant: user.tenantId,
-          p_origin: lane.origin_city, p_destination: lane.destination_city, p_equipment: lane.equipment_type,
-          p_incluir_spot: true,
-        });
-        if (tarifasError) console.error('[FRIA] Error en tarifas_vigentes_ruta (Home):', tarifasError);
-        const mxnRates = (tarifas || [])
-          .filter(r => (r.moneda || 'MXN') === 'MXN' && r.tarifa != null)
-          .map(r => Number(r.tarifa));
-        if (!mxnRates.length) return null;
-        return { ...lane, bestPrice: Math.min(...mxnRates) };
+        const filas = await fetchMejorCosto(supabase, user.tenantId, lane.origin_city, lane.destination_city, lane.equipment_type);
+        const mxn = filas.find(r => (r.moneda || 'MXN') === 'MXN');
+        if (!mxn) return null;
+        return { ...lane, bestPrice: Number(mxn.tarifa), costo: mxn };
       }))).filter(Boolean).slice(0, 5);
       const withMarket = await Promise.all(lanesWithCost.map(async lane => {
         const market = await fetchMarketRate(supabase, lane.origin_city, lane.destination_city, lane.equipment_type);
@@ -288,9 +282,24 @@ export default function HomePage({ user }) {
                       <div style={{ fontWeight: 600 }}>{r.origin_city} → {r.destination_city}</div>
                       <div style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>{equipLabel}</div>
                     </div>
-                    <div style={{ fontFamily: 'var(--mono)' }}>${r.bestPrice.toLocaleString()}</div>
+                    <div>
+                      <div style={{ fontFamily: 'var(--mono)' }}>${r.bestPrice.toLocaleString()}</div>
+                      {(() => {
+                        const n = costoNota(r.costo);
+                        return n ? (
+                          <div style={{ fontSize: '10px', lineHeight: 1.35, marginTop: '2px', color: n.referencia ? '#B36B00' : 'var(--text-secondary)' }}>
+                            {n.texto}
+                          </div>
+                        ) : null;
+                      })()}
+                    </div>
                     <div style={{ fontFamily: 'var(--mono)', color: 'var(--text-secondary)' }}>
                       {r.market ? `$${fmtMarket(r.market.frai_value)}${r.market.currency && r.market.currency !== 'MXN' ? ' ' + r.market.currency : ''}` : '—'}
+                      {mercadoNota(r.market) && (
+                        <div style={{ fontSize: '10px', lineHeight: 1.35, marginTop: '2px', color: '#B36B00', fontFamily: 'var(--font)' }}>
+                          {mercadoNota(r.market)}
+                        </div>
+                      )}
                     </div>
                     <div><VsMarketPill pct={pct} /></div>
                     <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
