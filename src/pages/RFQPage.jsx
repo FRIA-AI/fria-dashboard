@@ -374,11 +374,10 @@ function ComparativaView({ result, hasMarketIntel, onNewQuote, onSellQuote }) {
     return () => { active = false; };
   }, [result.normalized?.origin_city, result.normalized?.destination_city, result.normalized?.equipment_type]);
 
-  // El indice FRAI de mercado esta en MXN, asi que solo se compara contra
-  // tarifas en MXN.
+  // El mercado FRAI v2 trae su moneda; solo se compara contra tarifas en la misma moneda.
+  const marketCur = market?.currency || 'MXN';
   const anyAboveMarket = market && comparison.some(c => {
-    if ((c.currency || 'MXN') !== 'MXN') return false;
-    const pct = pctVsMarket(c.price, market.frai_value);
+    const pct = pctVsMarket(c.price, market.frai_value, c.currency, marketCur);
     return pct != null && pct > 5;
   });
 
@@ -424,7 +423,7 @@ function ComparativaView({ result, hasMarketIntel, onNewQuote, onSellQuote }) {
                 Mercado FRAI
               </span>
               <span style={{ fontFamily: 'var(--mono)', fontSize: '12px', fontWeight: 700, color: 'var(--text-primary)' }}>
-                ${Number(market.frai_value).toLocaleString()}
+                ${Number(market.frai_value).toLocaleString()}{marketCur !== 'MXN' ? ` ${marketCur}` : ''}
               </span>
             </div>
           )}
@@ -444,7 +443,7 @@ function ComparativaView({ result, hasMarketIntel, onNewQuote, onSellQuote }) {
             display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '11px', fontWeight: 700, flexShrink: 0,
           }}>!</span>
           <span style={{ fontSize: '12px', color: '#5A4413', lineHeight: 1.5 }}>
-            Uno o más carriers cotizaron más de 5% arriba de la mediana de mercado (${Number(market.frai_value).toLocaleString()})
+            Uno o más carriers cotizaron más de 5% arriba de la mediana de mercado (${Number(market.frai_value).toLocaleString()}{marketCur !== 'MXN' ? ` ${marketCur}` : ''})
             para esta ruta y equipo — con base en <SourcesBadge pointCount={market.sources?.point_count} tenantCount={market.sources?.tenant_count} />.
           </span>
         </div>
@@ -504,7 +503,7 @@ function ComparativaView({ result, hasMarketIntel, onNewQuote, onSellQuote }) {
                 </div>
                 {market && (
                   <div style={{ minWidth: '70px', textAlign: 'center' }}>
-                    <VsMarketPill pct={(c.currency || 'MXN') === 'MXN' ? pctVsMarket(c.price, market.frai_value) : null} />
+                    <VsMarketPill pct={pctVsMarket(c.price, market.frai_value, c.currency, marketCur)} />
                   </div>
                 )}
                 {c.price != null && (

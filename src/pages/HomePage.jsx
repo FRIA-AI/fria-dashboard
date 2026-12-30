@@ -278,7 +278,7 @@ export default function HomePage({ user }) {
               </div>
               {marketRoutes.map((r, i) => {
                 const equipLabel = (r.equipment_type || '').replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
-                const pct = r.market ? pctVsMarket(r.bestPrice, r.market.frai_value) : null;
+                const pct = r.market ? pctVsMarket(r.bestPrice, r.market.frai_value, 'MXN', r.market.currency) : null;
                 return (
                   <div key={i} style={{
                     minWidth: '520px', display: 'grid', gridTemplateColumns: '1.4fr 1fr 1fr 1fr 0.9fr', padding: '10px 4px',
@@ -290,7 +290,7 @@ export default function HomePage({ user }) {
                     </div>
                     <div style={{ fontFamily: 'var(--mono)' }}>${r.bestPrice.toLocaleString()}</div>
                     <div style={{ fontFamily: 'var(--mono)', color: 'var(--text-secondary)' }}>
-                      {r.market ? `$${Number(r.market.frai_value).toLocaleString()}` : '—'}
+                      {r.market ? `$${Number(r.market.frai_value).toLocaleString()}${r.market.currency && r.market.currency !== 'MXN' ? ' ' + r.market.currency : ''}` : '—'}
                     </div>
                     <div><VsMarketPill pct={pct} /></div>
                     <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
