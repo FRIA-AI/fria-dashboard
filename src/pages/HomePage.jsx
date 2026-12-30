@@ -139,13 +139,19 @@ export default function HomePage({ user }) {
         lanesSeen[key] = true;
         candidateLanes.push({ origin_city: q.origin_city, destination_city: q.destination_city, equipment_type: q.equipment_type });
       });
+      // Mejor costo = el de la funcion unica tarifas_vigentes_ruta (la misma que
+      // Pricing e Historial): por ciudad, vigente hoy, una tarifa por carrier y moneda.
       const lanesWithCost = (await Promise.all(candidateLanes.map(async lane => {
-        const { data: rateCards } = await supabase.rpc('search_rate_cards_normalized', {
-          p_origin: lane.origin_city, p_destination: lane.destination_city, p_equipment_type: lane.equipment_type,
+        if (!user.tenantId) return null;
+        const { data: tarifas, error: tarifasError } = await supabase.rpc('tarifas_vigentes_ruta', {
+          p_tenant: user.tenantId,
+          p_origin: lane.origin_city, p_destination: lane.destination_city, p_equipment: lane.equipment_type,
+          p_incluir_spot: true,
         });
-        const mxnRates = (rateCards || [])
-          .filter(r => (r.currency || 'MXN') === 'MXN' && r.base_rate != null)
-          .map(r => Number(r.base_rate));
+        if (tarifasError) console.error('[FRIA] Error en tarifas_vigentes_ruta (Home):', tarifasError);
+        const mxnRates = (tarifas || [])
+          .filter(r => (r.moneda || 'MXN') === 'MXN' && r.tarifa != null)
+          .map(r => Number(r.tarifa));
         if (!mxnRates.length) return null;
         return { ...lane, bestPrice: Math.min(...mxnRates) };
       }))).filter(Boolean).slice(0, 5);
@@ -158,16 +164,16 @@ export default function HomePage({ user }) {
       setLoading(false);
     }
     load();
-  }, [user?.tenantUserId]);
+  }, [user?.tenantUserId, user?.tenantId]);
 
   const today = new Date().toLocaleDateString('es-MX', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
   const firstName = (user?.name || '').split(' ')[0] || '';
   const maxValue = Math.max(...monthly.map(m => m.value), 1);
 
   const STATS_DISPLAY = [
-    { label: 'Cotizaciones este mes', value: stats.thisMonth ?? '—' },
-    { label: 'Cotizaciones cerradas', value: stats.closedCount ?? '—', success: true },
-    { label: 'GM estimado este mes', lines: stats.gmLines, success: true },
+    { label: 'Tus cotizaciones este mes', value: stats.thisMonth ?? '—' },
+    { label: 'Tus cotizaciones cerradas', value: stats.closedCount ?? '—', success: true },
+    { label: 'Tu GM estimado este mes', lines: stats.gmLines, success: true },
     { label: 'Accuracy FRAI', value: stats.accuracy != null ? `${stats.accuracy}%` : '—' },
   ];
 
