@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { supabase } from './supabaseClient';
 import LoginPage from './pages/LoginPage';
 import SetPasswordPage from './pages/SetPasswordPage';
@@ -36,6 +36,7 @@ export default function App() {
   const [sellContext, setSellContext] = useState(null);
   const [isFriaStaff, setIsFriaStaff] = useState(false);
   const [rfqResult, setRfqResult] = useState(null);
+  const lastAuthUserId = useRef(null); // para detectar cambio de cuenta en el mismo navegador
 
   function goToSellQuote(context) {
     setSellContext(context);
@@ -58,6 +59,20 @@ export default function App() {
   const isAuthCallback = (window.__FRIA_INITIAL_HASH__ || '').includes('type=invite') || (window.__FRIA_INITIAL_HASH__ || '').includes('type=recovery');
 
   async function loadProfile(session) {
+    // Si cambia la cuenta (o se cierra sesion), se limpia TODO el estado de pantalla
+    // que vive en App: si no, la pantalla del usuario anterior (por ejemplo una
+    // cotizacion de otro tenant) se queda visible con la cuenta nueva.
+    const authUserId = session?.user?.id ?? null;
+    const previousAuthUserId = lastAuthUserId.current;
+    lastAuthUserId.current = authUserId;
+    // Solo cuando habia una sesion previa y cambio (otra cuenta o cierre de
+    // sesion): en la primera carga no se toca nada (ej. regreso de ?connected).
+    if (previousAuthUserId !== null && authUserId !== previousAuthUserId) {
+      setRfqResult(null);
+      setSellContext(null);
+      setIsFriaStaff(false);
+      setActiveTab('home');
+    }
     if (!session) {
       setUser(null);
       setMounted(true);
