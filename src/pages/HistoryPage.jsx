@@ -62,100 +62,74 @@ const DetalleRow = ({ header, cols }) => (
   </div>
 );
 
-// Misma logica de referencia que RFQPage.jsx (tarifarios + cotizaciones
-// vendidas anteriores, match bidireccional en pares, tarifario > cotizacion
-// anterior por carrier). En la version beta FRIA ya no pide tarifa a los
-// carriers: la tarifa de cada carrier considerado sale de aqui.
-async function fetchReferenceByCarrier(quoteId, originCity, destinationCity, equipmentType) {
-  const today = new Date().toISOString().slice(0, 10);
-  const twelveMonthsAgo = new Date();
-  twelveMonthsAgo.setMonth(twelveMonthsAgo.getMonth() - 12);
-
-  const { data: rateCardsData } = await supabase
-    .from('rate_cards')
-    .select('carrier_id, base_rate, valid_until, currency')
-    .eq('equipment_type', equipmentType)
-    .eq('is_active', true)
-    .or(`valid_until.is.null,valid_until.gte.${today}`)
-    .or(`and(origin_city.ilike.%${originCity}%,destination_city.ilike.%${destinationCity}%),and(origin_city.ilike.%${destinationCity}%,destination_city.ilike.%${originCity}%)`)
-    .limit(50);
-
-  const { data: historicalQuotes } = await supabase
-    .from('quotes')
-    .select('sell_price, sell_currency, created_at, selected_rfq_id')
-    .neq('id', quoteId)
-    .eq('equipment_type', equipmentType)
-    .ilike('origin_city', `%${originCity}%`)
-    .ilike('destination_city', `%${destinationCity}%`)
-    .gte('created_at', twelveMonthsAgo.toISOString())
-    .not('sell_price', 'is', null)
-    .order('created_at', { ascending: false })
-    .limit(50);
-
-  const rfqIds = (historicalQuotes || []).map(q => q.selected_rfq_id).filter(Boolean);
-  let carrierByRfqId = {};
-  if (rfqIds.length) {
-    const { data: winningRfqs } = await supabase.from('quote_rfqs').select('id, carrier_id').in('id', rfqIds);
-    (winningRfqs || []).forEach(r => { carrierByRfqId[r.id] = r.carrier_id; });
+// Referencia por carrier. Misma fuente unica que Pricing: la funcion
+// tarifas_vigentes_ruta (clave por ciudad, una tarifa por carrier y moneda,
+// vigencia, spot 30 dias, reverso solo portacontenedores en 4 puertos).
+//  - current: tarifa vigente HOY (cuenta como costo).
+//  - expired: ultima tarifa ya vencida (solo REFERENCIA, no cuenta como costo),
+//    tomada de tarifas_historico_ruta. Una cotizacion anterior (precio de
+//    venta) NUNCA se usa como costo.
+async function fetchReferenceByCarrier(tenantId, originCity, destinationCity, equipmentType) {
+  if (!tenantId) {
+    console.error('[FRIA] Sin tenantId en el usuario -- no se pueden buscar tarifas.');
+    return {};
   }
+  const today = new Date().toISOString().slice(0, 10);
+  const args = { p_tenant: tenantId, p_origin: originCity, p_destination: destinationCity, p_equipment: equipmentType };
 
-  // Tarifario mas barato por carrier Y moneda (no se comparan MXN con USD).
-  const bestRateCardByCarrierCurrency = {};
-  (rateCardsData || []).forEach(r => {
-    const currency = r.currency || 'MXN';
-    const key = `${r.carrier_id}|${currency}`;
-    const current = bestRateCardByCarrierCurrency[key];
-    if (!current || Number(r.base_rate) < Number(current.base_rate)) {
-      bestRateCardByCarrierCurrency[key] = { ...r, currency };
-    }
-  });
-  // Por carrier: la referencia principal es la de MXN si existe (si no, la
-  // primera moneda disponible); las demas monedas viajan en `others`.
-  const bestRateCardByCarrier = {};
-  Object.values(bestRateCardByCarrierCurrency)
-    .sort((a, b) => currencyRank(a.currency) - currencyRank(b.currency))
-    .forEach(r => {
-      if (!bestRateCardByCarrier[r.carrier_id]) bestRateCardByCarrier[r.carrier_id] = { ...r, others: [] };
-      else bestRateCardByCarrier[r.carrier_id].others.push(r);
-    });
-
-  const bestHistoricalByCarrier = {};
-  (historicalQuotes || []).forEach(q => {
-    const carrierId = carrierByRfqId[q.selected_rfq_id];
-    if (!carrierId) return;
-    const current = bestHistoricalByCarrier[carrierId];
-    if (!current || new Date(q.created_at) > new Date(current.created_at)) bestHistoricalByCarrier[carrierId] = { ...q, carrier_id: carrierId };
-  });
+  const [vig, his] = await Promise.all([
+    supabase.rpc('tarifas_vigentes_ruta', { ...args, p_incluir_spot: true }),
+    supabase.rpc('tarifas_historico_ruta', args),
+  ]);
+  if (vig.error) console.error('[FRIA] Error en tarifas_vigentes_ruta:', vig.error);
+  if (his.error) console.error('[FRIA] Error en tarifas_historico_ruta:', his.error);
 
   const byCarrier = {};
-  Object.keys(bestRateCardByCarrier).forEach(carrierId => {
-    const rc = bestRateCardByCarrier[carrierId];
-    byCarrier[carrierId] = {
-      source: 'tarifario', price: Number(rc.base_rate), currency: rc.currency, validUntil: rc.valid_until || null,
-      others: rc.others.map(o => ({ price: Number(o.base_rate), currency: o.currency, validUntil: o.valid_until || null })),
-      detail: rc.valid_until ? `Vigente hasta ${rc.valid_until}` : 'Tarifario de referencia',
-    };
-  });
-  Object.keys(bestHistoricalByCarrier).forEach(carrierId => {
-    if (byCarrier[carrierId]) return; // el tarifario ya manda si existe
-    const h = bestHistoricalByCarrier[carrierId];
-    byCarrier[carrierId] = { source: 'cotizacion_anterior', price: Number(h.sell_price), currency: h.sell_currency || 'MXN', detail: `Cotización de hace ${timeAgo(h.created_at)}` };
-  });
+  // MXN primero: la referencia principal es la de MXN si existe; las demas
+  // monedas viajan en `others`.
+  [...(vig.data || [])]
+    .sort((x, y) => currencyRank(x.moneda) - currencyRank(y.moneda))
+    .forEach(r => {
+      const item = { price: Number(r.tarifa), currency: r.moneda || 'MXN', validUntil: r.vigente_hasta || null };
+      if (!byCarrier[r.carrier_id]) {
+        byCarrier[r.carrier_id] = {
+          name: r.carrier || 'Carrier', expired: null,
+          current: { source: r.tipo === 'spot' ? 'spot' : 'tarifario', ...item, others: [] },
+        };
+      } else {
+        byCarrier[r.carrier_id].current.others.push(item);
+      }
+    });
+
+  (his.data || [])
+    .filter(h => !h.vigente_hoy && h.hasta && h.hasta < today)
+    .forEach(h => {
+      const entry = byCarrier[h.carrier_id];
+      if (entry?.current) return; // ya tiene tarifa vigente
+      if (!entry || h.hasta > entry.expired.hasta) {
+        byCarrier[h.carrier_id] = {
+          name: h.carrier || 'Carrier', current: null,
+          expired: { price: Number(h.tarifa), currency: h.moneda || 'MXN', hasta: h.hasta },
+        };
+      }
+    });
 
   return byCarrier;
 }
 
 const ORIGIN_BADGE = {
   tarifario: { label: 'Tarifario', bg: '#EEF1F8', color: 'var(--text-secondary)' },
-  cotizacion_anterior: { label: 'Cotización anterior', bg: 'var(--info-bg)', color: 'var(--info-text)' },
+  spot: { label: 'Spot', bg: 'var(--info-bg)', color: 'var(--info-text)' },
+  vencida: { label: 'Referencia vencida', bg: '#FFF4E5', color: '#B36B00' },
   // Solo cotizaciones viejas, de cuando FRIA todavia pedia tarifa por correo.
   rfq: { label: 'Cotizó el carrier', bg: 'var(--success-bg)', color: 'var(--success-text)' },
 };
 
 // Tarifa efectiva de un carrier en esta cotizacion:
-// 1) respuesta real del carrier (solo cotizaciones viejas con RFQ por correo),
-// 2) tarifario vigente, 3) cotizacion anterior. Si no hay ninguna -> null
-// (se muestra en blanco con estatus "Sin tarifa").
+// 1) respuesta real del carrier (solo cotizaciones viejas con RFQ por correo,
+//    que sirven como historial), 2) tarifa vigente hoy (misma fuente que
+//    Pricing). Si no hay ninguna -> null ("Sin tarifa"); en ese caso la ultima
+//    tarifa vencida, si existe, se muestra aparte como referencia.
 function effectiveRate(r) {
   if (r.live?.status === 'responded' && r.live.quoted_rate) {
     return {
@@ -166,19 +140,20 @@ function effectiveRate(r) {
       others: [],
     };
   }
-  if (r.reference) {
+  if (r.reference?.current) {
+    const c = r.reference.current;
     return {
-      source: r.reference.source,
-      price: r.reference.price,
-      currency: r.reference.currency || 'MXN',
-      validUntil: r.reference.validUntil || null,
-      others: r.reference.others || [],
+      source: c.source,
+      price: c.price,
+      currency: c.currency || 'MXN',
+      validUntil: c.validUntil || null,
+      others: c.others || [],
     };
   }
   return null;
 }
 
-const DetalleRFQ = ({ quote, onBack, onSellQuote }) => {
+const DetalleRFQ = ({ quote, tenantId, onBack, onSellQuote }) => {
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
   const [status, setStatus] = useState(quote.status);
@@ -200,17 +175,13 @@ const DetalleRFQ = ({ quote, onBack, onSellQuote }) => {
       if (error) { setLoading(false); return; }
 
       const referenceByCarrier = await fetchReferenceByCarrier(
-        quote.id, quote.origin_city, quote.destination_city, quote.equipment_type
+        tenantId, quote.origin_city, quote.destination_city, quote.equipment_type
       );
 
-      // Nombres de carriers que solo vienen de la referencia (cotizaciones viejas sin registro por carrier)
+      // Carriers con tarifa vigente que no estan entre los considerados de esta cotizacion
       const liveCarrierIds = new Set((liveRfqs || []).map(r => r.carrier_id));
-      const onlyReferenceIds = Object.keys(referenceByCarrier).filter(id => !liveCarrierIds.has(id));
-      let referenceNames = {};
-      if (onlyReferenceIds.length) {
-        const { data: carriersData } = await supabase.from('carriers').select('id, name').in('id', onlyReferenceIds);
-        (carriersData || []).forEach(c => { referenceNames[c.id] = c.name; });
-      }
+      const onlyReferenceIds = Object.keys(referenceByCarrier)
+        .filter(id => !liveCarrierIds.has(id) && referenceByCarrier[id].current);
 
       const liveRows = (liveRfqs || []).map(r => ({
         carrierId: r.carrier_id,
@@ -220,7 +191,7 @@ const DetalleRFQ = ({ quote, onBack, onSellQuote }) => {
       }));
       const referenceOnlyRows = onlyReferenceIds.map(id => ({
         carrierId: id,
-        name: referenceNames[id] || 'Carrier',
+        name: referenceByCarrier[id].name || 'Carrier',
         reference: referenceByCarrier[id],
         live: null,
       }));
@@ -242,7 +213,7 @@ const DetalleRFQ = ({ quote, onBack, onSellQuote }) => {
       setLoading(false);
     }
     load();
-  }, [quote.id, quote.origin_city, quote.destination_city, quote.equipment_type]);
+  }, [quote.id, tenantId, quote.origin_city, quote.destination_city, quote.equipment_type]);
 
   return (
     <div style={{ padding: '48px var(--page-pad-x)', display: 'flex', flexDirection: 'column', gap: '20px' }}>
@@ -318,7 +289,9 @@ const DetalleRFQ = ({ quote, onBack, onSellQuote }) => {
           <DetalleRow header cols={['Carrier', 'Estatus', 'Fuente', 'Tarifa', 'Vigencia', '']} />
           {rows.map((r, i) => {
             const rate = r.rate;
-            const sourceBadge = rate ? ORIGIN_BADGE[rate.source] : null;
+            // Sin tarifa vigente: la ultima tarifa vencida (si existe) se muestra solo como referencia.
+            const expired = !rate ? (r.reference?.expired || null) : null;
+            const sourceBadge = rate ? ORIGIN_BADGE[rate.source] : (expired ? ORIGIN_BADGE.vencida : null);
             const carrierNotes = r.live?.carrier_notes ? String(r.live.carrier_notes).trim() : '';
             const validityIsReference = !!rate && rate.source !== 'rfq' && !!rate.validUntil;
             return (
@@ -340,6 +313,11 @@ const DetalleRFQ = ({ quote, onBack, onSellQuote }) => {
                 </span>,
                 <span key="rate" style={{ fontFamily: 'var(--mono)', color: 'var(--text-primary)' }}>
                   {rate ? `$${rate.price.toLocaleString()} ${rate.currency}` : ''}
+                  {expired && (
+                    <span style={{ color: 'var(--text-secondary)' }}>
+                      ${expired.price.toLocaleString()} {expired.currency}
+                    </span>
+                  )}
                   {(rate?.others || []).map((o, k) => (
                     <span key={k} style={{ display: 'block', fontSize: '11px', color: 'var(--text-secondary)' }}>
                       + ${o.price.toLocaleString()} {o.currency}
@@ -351,6 +329,11 @@ const DetalleRFQ = ({ quote, onBack, onSellQuote }) => {
                     <>
                       {rate.validUntil}
                       {validityIsReference && <span style={{ display: 'block', fontSize: '10px', color: 'var(--text-secondary)' }}>tarifario</span>}
+                    </>
+                  ) : expired ? (
+                    <>
+                      venció {expired.hasta}
+                      <span style={{ display: 'block', fontSize: '10px', color: 'var(--text-secondary)' }}>referencia, no cuenta como costo</span>
                     </>
                   ) : ''}
                 </span>,
@@ -431,7 +414,7 @@ export default function HistoryPage({ user, onSellQuote }) {
   });
 
   if (selected) {
-    return <DetalleRFQ quote={selected} onBack={() => setSelected(null)} onSellQuote={onSellQuote} />;
+    return <DetalleRFQ quote={selected} tenantId={user.tenantId} onBack={() => setSelected(null)} onSellQuote={onSellQuote} />;
   }
 
   return (
