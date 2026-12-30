@@ -64,6 +64,7 @@ export default function MarketIntelligencePage({ user }) {
       const { data: fraiData } = await supabase
         .from('frai_index_values')
         .select('origin_city, destination_city, equipment_type, frai_value, projection_low, projection_high, sources, created_at')
+        .eq('calc_version', 'v1')
         .order('created_at', { ascending: false })
         .limit(1000);
 

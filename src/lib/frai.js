@@ -17,6 +17,7 @@ export async function fetchMarketRate(supabase, originCity, destinationCity, equ
     .eq('origin_city', normOrigin)
     .eq('destination_city', normDest)
     .eq('equipment_type', equipmentType)
+    .eq('calc_version', 'v1')
     .order('created_at', { ascending: false })
     .limit(1)
     .maybeSingle();
