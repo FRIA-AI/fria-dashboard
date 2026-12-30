@@ -3,6 +3,7 @@ import { saveRFQ } from '../store';
 import { supabase } from '../supabaseClient';
 import { fetchMarketRate, pctVsMarket, fmtMarket } from '../lib/frai';
 import { VsMarketPill, SourcesBadge } from '../components/FraiWidgets';
+import { fmtFecha, mercadoNota } from '../lib/costos';
 
 const EXAMPLES = [
   'Monterrey a Laredo, dry van, 2 unidades',
@@ -63,31 +64,39 @@ async function fetchComparison(quoteId, tenantId, originCity, destinationCity, e
     return [];
   }
 
-  const { data, error } = await supabase.rpc('tarifas_vigentes_ruta', {
+  const { data, error } = await supabase.rpc('opciones_ruta', {
     p_tenant: tenantId,
     p_origin: originCity,
     p_destination: destinationCity,
     p_equipment: equipmentType,
-    p_incluir_spot: true,
   });
-  if (error) console.error('[FRIA] Error en tarifas_vigentes_ruta:', error);
-  console.log('[FRIA] tarifas vigentes encontradas:', data);
+  if (error) console.error('[FRIA] Error en opciones_ruta:', error);
+  console.log('[FRIA] opciones de la ruta (vigentes + referencias):', data);
 
   const result = (data || []).map(r => {
     const esSpot = r.tipo === 'spot';
-    const vigencia = r.vigente_hasta ? ` · vigente hasta ${r.vigente_hasta}` : '';
+    const esReferencia = r.estado === 'referencia';
     const sentido = r.sentido === 'reverso' ? ' · tarifa del sentido contrario (portacontenedores)' : '';
+    const tipoTxt = esSpot ? 'Spot' : 'Tarifario';
+    const detail = esReferencia
+      ? `Última tarifa (${tipoTxt.toLowerCase()}) · venció ${fmtFecha(r.hasta)}${sentido}`
+      : `${tipoTxt}${r.hasta ? ` · vigente hasta ${r.hasta}` : ''}${sentido}`;
     return {
       carrierId: r.carrier_id,
       name: r.carrier || 'Carrier',
       price: Number(r.tarifa),
       currency: r.moneda || 'MXN',
-      source: esSpot ? 'spot' : 'tarifario',
-      detail: `${esSpot ? 'Spot' : 'Tarifario'}${vigencia}${sentido}`,
+      source: esReferencia ? 'referencia' : (esSpot ? 'spot' : 'tarifario'),
+      estado: r.estado,
+      hasta: r.hasta,
+      detail,
     };
-  }).sort((a, b) => currencyRank(a.currency) - currencyRank(b.currency) || a.price - b.price);
+  }).sort((a, b) =>
+    (a.estado === 'referencia') - (b.estado === 'referencia')
+    || currencyRank(a.currency) - currencyRank(b.currency)
+    || a.price - b.price);
 
-  console.log('[FRIA] Comparativa final (tarifas vigentes, una por carrier y moneda):', result);
+  console.log('[FRIA] Comparativa final (vigentes primero; referencias vencidas al final):', result);
   return result;
 }
 
@@ -196,7 +205,7 @@ export default function RFQPage({ user, onSellQuote, result, setResult }) {
 
       saveRFQ({
         id: rfqId, userName: user.name, userId: user.id, message, lane,
-        timestamp: new Date().toISOString(), status: 'sent', hasAnalysis: comparison.some(c => c.price != null),
+        timestamp: new Date().toISOString(), status: 'sent', hasAnalysis: comparison.some(c => c.price != null && c.estado !== 'referencia'),
       });
 
       setResult({ rfqId, lane, message, comparison, normalized });
@@ -295,6 +304,7 @@ const SOURCE_BADGE = {
   spot: { label: 'Spot', bg: 'var(--info-bg)', color: 'var(--info-text)' },
   tarifario: { label: 'Tarifario', bg: '#EEF1F8', color: 'var(--text-secondary)' },
   sin_datos: { label: 'Sin tarifa', bg: '#F5F5F5', color: 'var(--text-secondary)' },
+  referencia: { label: 'Referencia', bg: '#FFF4E5', color: '#B36B00' },
 };
 
 function ComparativaView({ result, hasMarketIntel, onNewQuote, onSellQuote }) {
@@ -302,7 +312,7 @@ function ComparativaView({ result, hasMarketIntel, onNewQuote, onSellQuote }) {
   // "Mas economica" se marca por moneda: nunca se compara MXN contra USD.
   const cheapestByCurrency = {};
   comparison.forEach(c => {
-    if (c.price == null) return;
+    if (c.price == null || c.estado === 'referencia') return; // una referencia vencida nunca es la mas economica
     const cur = c.currency || 'MXN';
     if (!cheapestByCurrency[cur]) cheapestByCurrency[cur] = c;
   });
@@ -376,7 +386,11 @@ function ComparativaView({ result, hasMarketIntel, onNewQuote, onSellQuote }) {
 
   // El mercado FRAI v2 trae su moneda; solo se compara contra tarifas en la misma moneda.
   const marketCur = market?.currency || 'MXN';
+  const soloReferencias = comparison.length > 0 && comparison.every(c => c.estado === 'referencia');
+  const anioActual = new Date().getFullYear();
+  const anioReferencia = comparison.reduce((mx, c) => Math.max(mx, Number(String(c.hasta || '').slice(0, 4)) || 0), 0);
   const anyAboveMarket = market && comparison.some(c => {
+    if (c.estado === 'referencia') return false;
     const pct = pctVsMarket(c.price, market.frai_value, c.currency, marketCur);
     return pct != null && pct > 5;
   });
@@ -425,6 +439,9 @@ function ComparativaView({ result, hasMarketIntel, onNewQuote, onSellQuote }) {
               <span style={{ fontFamily: 'var(--mono)', fontSize: '12px', fontWeight: 700, color: 'var(--text-primary)' }}>
                 ${fmtMarket(market.frai_value)}{marketCur !== 'MXN' ? ` ${marketCur}` : ''}
               </span>
+              {mercadoNota(market) && (
+                <span style={{ fontSize: '10px', color: '#B36B00' }}>{mercadoNota(market)}</span>
+              )}
             </div>
           )}
           <div style={{ fontFamily: 'var(--mono)', fontSize: '12px', color: 'var(--text-secondary)' }}>
@@ -449,12 +466,23 @@ function ComparativaView({ result, hasMarketIntel, onNewQuote, onSellQuote }) {
         </div>
       )}
 
+      {soloReferencias && (
+        <div style={{
+          padding: '14px 16px', borderRadius: 'var(--radius-lg)', background: '#FFF4E5',
+          border: '1px solid rgba(179,107,0,.35)', fontSize: '12px', color: '#6B4300', lineHeight: 1.5,
+        }}>
+          Ninguno de tus carriers tiene una tarifa vigente para esta ruta y equipo{anioReferencia && anioReferencia < anioActual ? ` (${anioActual} aún sin tarifas vigentes)` : ''}.
+          Abajo ves su última tarifa vencida, solo como <strong>referencia</strong>: no se puede armar una venta con ella.
+          Pide una tarifa actualizada al carrier.
+        </div>
+      )}
+
       {comparison.length === 0 ? (
         <div style={{
           background: 'var(--bg-card)', border: '1px solid var(--border-card)', borderRadius: 'var(--radius-lg)',
           padding: '20px 22px', textAlign: 'center', fontSize: '13px', color: 'var(--text-secondary)',
         }}>
-          Ningún carrier tiene una tarifa vigente para esta ruta y equipo.
+          Ningún carrier tiene una tarifa vigente ni una tarifa vencida reciente (últimos 12 meses) para esta ruta y equipo.
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
@@ -465,9 +493,9 @@ function ComparativaView({ result, hasMarketIntel, onNewQuote, onSellQuote }) {
               <div key={i} style={{
                 display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap',
                 padding: '18px 22px', borderRadius: 'var(--radius-lg)',
-                background: isCheapest ? 'var(--success-bg)' : 'var(--bg-card)',
+                background: isCheapest ? 'var(--success-bg)' : (c.estado === 'referencia' ? '#FFFBF3' : 'var(--bg-card)'),
                 border: `1px solid ${isCheapest ? 'var(--success-text)' : 'var(--border-card)'}`,
-                opacity: c.price == null ? 0.75 : 1,
+                opacity: c.price == null ? 0.75 : (c.estado === 'referencia' ? 0.9 : 1),
                 gap: '12px 16px',
               }}>
                 <div style={{ flex: 1 }}>
@@ -503,10 +531,10 @@ function ComparativaView({ result, hasMarketIntel, onNewQuote, onSellQuote }) {
                 </div>
                 {market && (
                   <div style={{ minWidth: '70px', textAlign: 'center' }}>
-                    <VsMarketPill pct={pctVsMarket(c.price, market.frai_value, c.currency, marketCur)} />
+                    {c.estado !== 'referencia' && <VsMarketPill pct={pctVsMarket(c.price, market.frai_value, c.currency, marketCur)} />}
                   </div>
                 )}
-                {c.price != null && (
+                {c.price != null && c.estado !== 'referencia' && (
                   <button
                     onClick={() => handleSellQuote(c)}
                     style={{
@@ -525,7 +553,7 @@ function ComparativaView({ result, hasMarketIntel, onNewQuote, onSellQuote }) {
             );
           })}
           <div style={{ fontSize: '11px', color: 'var(--text-secondary)', textAlign: 'center' }}>
-            Tarifas vigentes de tus carriers — elige el carrier con el que quieras armar la venta.
+            {soloReferencias ? 'Tarifas vencidas, solo como referencia.' : 'Tarifas vigentes de tus carriers — elige el carrier con el que quieras armar la venta.'}{!soloReferencias && comparison.some(c => c.estado === 'referencia') ? ' Las marcadas como referencia son la última tarifa vencida de ese carrier y no se pueden usar para armar la venta.' : ''}
           </div>
         </div>
       )}
