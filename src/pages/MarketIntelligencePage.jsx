@@ -2,7 +2,7 @@ import { useState, useEffect, useMemo } from 'react';
 import { supabase } from '../supabaseClient';
 import { cityLabel } from '../lib/cityLabels';
 import { fmtMarket } from '../lib/frai';
-import { fmtFecha, costoNota } from '../lib/costos';
+import { fmtFecha, costoNota, fetchReferencias, refEtiqueta } from '../lib/costos';
 import MercadoSerieChart from '../components/MercadoSerieChart';
 import {
   SourcesBadge, MarketStatCard, RangePositionBar, OptionsVsMedianBars, Phase2Frame,
@@ -59,6 +59,7 @@ export default function MarketIntelligencePage({ user }) {
   const [selectedDestination, setSelectedDestination] = useState('');
   const [selectedEquipment, setSelectedEquipment] = useState('');
   const [ownOptions, setOwnOptions] = useState([]);
+  const [refs, setRefs] = useState([]);
 
   useEffect(() => {
     async function load() {
@@ -151,6 +152,20 @@ export default function MarketIntelligencePage({ user }) {
         .map(r => ({ name: r.carrier || 'Carrier', price: Number(r.tarifa), estado: r.estado, hasta: r.hasta })));
     }
     loadOwn();
+  }, [selectedOrigin, selectedDestination, selectedEquipment, allRoutes, user?.tenantId]);
+
+  // Costos de referencia (sentido contrario / ciudad cercana): solo se muestran, nunca cuentan como costo
+  useEffect(() => {
+    let vivo = true;
+    async function loadRefs() {
+      if (!selected || !user?.tenantId) { setRefs([]); return; }
+      const data = await fetchReferencias(supabase, user.tenantId, selected.origin_city, selected.destination_city, selected.equipment_type);
+      if (!vivo) return;
+      const cur = selected.currency || 'MXN';
+      setRefs((data || []).filter(r => (r.moneda || 'MXN') === cur && r.tarifa != null));
+    }
+    loadRefs();
+    return () => { vivo = false; };
   }, [selectedOrigin, selectedDestination, selectedEquipment, allRoutes, user?.tenantId]);
 
   const bestOwnPrice = ownOptions.length ? Math.min(...ownOptions.map(o => o.price)) : null;
@@ -322,6 +337,23 @@ export default function MarketIntelligencePage({ user }) {
             high={Number(selected.projection_high)}
             markers={ownOptions.map(o => ({ value: o.price, label: o.name, color: o.price === bestOwnPrice ? 'var(--success-text)' : 'var(--accent-primary)' }))}
           />
+          {refs.length > 0 && (
+            <div style={{ marginTop: '22px', paddingTop: '18px', borderTop: '1px solid var(--border-card)' }}>
+              <div style={{ fontSize: '13px', fontWeight: 700, marginBottom: '4px' }}>Costos de referencia</div>
+              <div style={{ fontSize: '11px', color: 'var(--text-secondary)', marginBottom: '10px' }}>
+                No cuentan como tu mejor costo ni entran a la mediana.
+              </div>
+              {refs.map((r, i) => (
+                <div key={i} style={{ display: 'flex', justifyContent: 'space-between', gap: '16px', padding: '8px 0', borderTop: i ? '1px solid var(--border-card)' : 'none', fontSize: '12px' }}>
+                  <div>
+                    <div style={{ fontWeight: 600 }}>{r.carrier || 'Carrier'}</div>
+                    <div style={{ color: '#B36B00' }}>{refEtiqueta(r)}</div>
+                  </div>
+                  <div style={{ fontFamily: 'var(--mono)', fontWeight: 700 }}>{moneyExact(Number(r.tarifa), selected?.currency)}</div>
+                </div>
+              ))}
+            </div>
+          )}
           {ownOptions.length > 0 && (
             <div style={{ marginTop: '22px', paddingTop: '18px', borderTop: '1px solid var(--border-card)' }}>
               <div style={{ fontSize: '13px', fontWeight: 700, marginBottom: '12px' }}>{ownEsReferencia ? 'Tus referencias (tarifas vencidas) vs mediana' : 'Tus opciones vs mediana'}</div>

@@ -3,7 +3,7 @@ import { saveRFQ } from '../store';
 import { supabase } from '../supabaseClient';
 import { fetchMarketRate, pctVsMarket, fmtMarket } from '../lib/frai';
 import { VsMarketPill, SourcesBadge } from '../components/FraiWidgets';
-import { fmtFecha, mercadoNota } from '../lib/costos';
+import { fmtFecha, mercadoNota, fetchReferencias, refEtiqueta } from '../lib/costos';
 
 const EXAMPLES = [
   'Monterrey a Laredo, dry van, 2 unidades',
@@ -96,8 +96,24 @@ async function fetchComparison(quoteId, tenantId, originCity, destinationCity, e
     || currencyRank(a.currency) - currencyRank(b.currency)
     || a.price - b.price);
 
-  console.log('[FRIA] Comparativa final (vigentes primero; referencias vencidas al final):', result);
-  return result;
+  // Referencias que NO son costo (sentido contrario / ciudad cercana): entran como 'referencia'
+  // para que valgan las mismas reglas: nunca la mas economica, sin 'Armar venta', sin comparar con mercado.
+  const refs = await fetchReferencias(supabase, tenantId, originCity, destinationCity, equipmentType);
+  const refRows = refs.map(r => ({
+    carrierId: r.carrier_id,
+    name: r.carrier || 'Carrier',
+    price: Number(r.tarifa),
+    currency: r.moneda || 'MXN',
+    source: 'referencia',
+    estado: 'referencia',
+    hasta: r.hasta,
+    refTipo: r.tipo_ref,
+    detail: refEtiqueta(r),
+  })).sort((a, b) => currencyRank(a.currency) - currencyRank(b.currency) || a.price - b.price);
+  const final = [...result, ...refRows];
+
+  console.log('[FRIA] Comparativa final (vigentes primero; referencias al final):', final);
+  return final;
 }
 
 export default function RFQPage({ user, onSellQuote, result, setResult }) {
@@ -472,7 +488,7 @@ function ComparativaView({ result, hasMarketIntel, onNewQuote, onSellQuote }) {
           border: '1px solid rgba(179,107,0,.35)', fontSize: '12px', color: '#6B4300', lineHeight: 1.5,
         }}>
           Ninguno de tus carriers tiene una tarifa vigente para esta ruta y equipo{anioReferencia && anioReferencia < anioActual ? ` (${anioActual} aún sin tarifas vigentes)` : ''}.
-          Abajo ves su última tarifa vencida, solo como <strong>referencia</strong>: no se puede armar una venta con ella.
+          Abajo ves costos solo como <strong>referencia</strong> (última tarifa vencida, ruta en sentido contrario o ciudad cercana): no se puede armar una venta con ellos.
           Pide una tarifa actualizada al carrier.
         </div>
       )}
@@ -553,7 +569,7 @@ function ComparativaView({ result, hasMarketIntel, onNewQuote, onSellQuote }) {
             );
           })}
           <div style={{ fontSize: '11px', color: 'var(--text-secondary)', textAlign: 'center' }}>
-            {soloReferencias ? 'Tarifas vencidas, solo como referencia.' : 'Tarifas vigentes de tus carriers — elige el carrier con el que quieras armar la venta.'}{!soloReferencias && comparison.some(c => c.estado === 'referencia') ? ' Las marcadas como referencia son la última tarifa vencida de ese carrier y no se pueden usar para armar la venta.' : ''}
+            {soloReferencias ? 'Costos de referencia: no se pueden usar para armar la venta.' : 'Tarifas vigentes de tus carriers — elige el carrier con el que quieras armar la venta.'}{!soloReferencias && comparison.some(c => c.estado === 'referencia') ? ' Las marcadas como referencia (tarifa vencida, sentido contrario o ciudad cercana) no se pueden usar para armar la venta y deben reconfirmarse con el carrier.' : ''}
           </div>
         </div>
       )}
