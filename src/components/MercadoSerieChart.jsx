@@ -72,7 +72,9 @@ export default function MercadoSerieChart({ origin, destination, equipment, curr
 
   // Escalas
   const vals = [];
-  [A, B].forEach(s => s.forEach(p => { if (p) vals.push(p.min, p.max, p.med); }));
+  // Solo lo que se dibuja: banda y mediana del año elegido; del año anterior solo la mediana
+  A.forEach(p => { if (p) vals.push(p.min, p.max, p.med); });
+  B.forEach(p => { if (p) vals.push(p.med); });
   let lo = vals.length ? Math.min(...vals) : 0;
   let hi = vals.length ? Math.max(...vals) : 1;
   if (hi === lo) { hi = lo * 1.1 + 1; lo = lo * 0.9; }
