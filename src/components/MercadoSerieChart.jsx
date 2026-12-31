@@ -6,6 +6,7 @@ const MESES = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'O
 const W = 760, H = 270, PL = 64, PR = 16, PT = 14, PB = 30;
 const COLOR_A = 'var(--accent-primary)';
 const COLOR_B = '#9AA0A6';
+const COLOR_O = 'var(--success-text, #1E8E5A)';
 
 function money(v, cur) {
   return `$${fmtMarket(v)}${cur && cur !== 'MXN' ? ' ' + cur : ''}`;
@@ -23,11 +24,12 @@ function tramos(arr) {
   return out;
 }
 
-export default function MercadoSerieChart({ origin, destination, equipment, currency }) {
+export default function MercadoSerieChart({ origin, destination, equipment, currency, tenantId }) {
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
   const [anio, setAnio] = useState(new Date().getFullYear());
   const [hover, setHover] = useState(null);
+  const [propias, setPropias] = useState([]);
 
   useEffect(() => {
     let vivo = true;
@@ -45,6 +47,26 @@ export default function MercadoSerieChart({ origin, destination, equipment, curr
     load();
     return () => { vivo = false; };
   }, [origin, destination, equipment]);
+
+  // Tu mejor costo por mes: misma funcion que usa Historial (tarifas_serie_ruta), solo tus carriers
+  useEffect(() => {
+    let vivo = true;
+    async function loadPropias() {
+      if (!tenantId || !origin || !destination || !equipment) { setPropias([]); return; }
+      const hoy = new Date();
+      const fin = anio >= hoy.getFullYear() ? hoy : new Date(anio, 11, 31);
+      const iso = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      const { data, error } = await supabase.rpc('tarifas_serie_ruta', {
+        p_tenant: tenantId, p_origin: origin, p_destination: destination, p_equipment: equipment,
+        p_periodo: 'mes', p_desde: `${anio}-01-01`, p_hasta: iso(fin),
+      });
+      if (!vivo) return;
+      if (error) { console.error('[FRIA] Error en tarifas_serie_ruta (MI):', error); setPropias([]); return; }
+      setPropias(data || []);
+    }
+    loadPropias();
+    return () => { vivo = false; };
+  }, [tenantId, origin, destination, equipment, anio]);
 
   const porAnio = useMemo(() => {
     const m = {};
@@ -66,6 +88,16 @@ export default function MercadoSerieChart({ origin, destination, equipment, curr
   }, [porAnio]);
 
   const A = porAnio[anio] || Array(12).fill(null);
+  const curMoneda = (rows[0] && rows[0].moneda) || currency || 'MXN';
+  const O = useMemo(() => {
+    const arr = Array(12).fill(null);
+    (propias || []).filter(r => r.tipo === 'todos' && (r.moneda || 'MXN') === curMoneda).forEach(r => {
+      if (Number(String(r.periodo).slice(0, 4)) !== anio) return;
+      arr[Number(String(r.periodo).slice(5, 7)) - 1] = { med: Number(r.minimo), carriers: r.carriers };
+    });
+    return arr;
+  }, [propias, curMoneda, anio]);
+  const hayO = O.some(Boolean);
   const B = porAnio[anio - 1] || Array(12).fill(null);
   const hayA = A.some(Boolean), hayB = B.some(Boolean);
   const cur = (rows[0] && rows[0].moneda) || currency || 'MXN';
@@ -75,6 +107,7 @@ export default function MercadoSerieChart({ origin, destination, equipment, curr
   // Solo lo que se dibuja: banda y mediana del año elegido; del año anterior solo la mediana
   A.forEach(p => { if (p) vals.push(p.min, p.max, p.med); });
   B.forEach(p => { if (p) vals.push(p.med); });
+  O.forEach(p => { if (p) vals.push(p.med); });
   let lo = vals.length ? Math.min(...vals) : 0;
   let hi = vals.length ? Math.max(...vals) : 1;
   if (hi === lo) { hi = lo * 1.1 + 1; lo = lo * 0.9; }
@@ -98,8 +131,9 @@ export default function MercadoSerieChart({ origin, destination, equipment, curr
   const sinA = A.map((p, i) => (!p && !(anio === hoy.getFullYear() && i > hoy.getMonth()) ? MESES[i] : null)).filter(Boolean);
   const sinB = faltantes(B);
 
-  const hp = hover != null ? { a: A[hover], b: B[hover] } : null;
+  const hp = hover != null ? { a: A[hover], b: B[hover], o: O[hover] } : null;
   const delta = hp && hp.a && hp.b ? ((hp.a.med / hp.b.med) - 1) * 100 : null;
+  const deltaO = hp && hp.o && hp.a ? ((hp.o.med / hp.a.med) - 1) * 100 : null;
 
   const cardStyle = {
     background: 'var(--bg-card)', border: '1px solid var(--border-card)',
@@ -122,6 +156,11 @@ export default function MercadoSerieChart({ origin, destination, equipment, curr
           <span style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
             <svg width="22" height="8"><line x1="0" y1="4" x2="22" y2="4" stroke={COLOR_B} strokeWidth="2" strokeDasharray="4 3" /></svg>{anio - 1}
           </span>
+          {hayO && (
+            <span style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <svg width="22" height="8"><line x1="0" y1="4" x2="22" y2="4" stroke={COLOR_O} strokeWidth="2" /></svg>Tu mejor costo
+            </span>
+          )}
           <select value={anio} onChange={e => setAnio(Number(e.target.value))} style={{
             height: '30px', borderRadius: 'var(--radius-md)', background: 'var(--bg-card)',
             border: '1px solid var(--border-input)', padding: '0 8px', fontSize: '12px',
@@ -134,7 +173,7 @@ export default function MercadoSerieChart({ origin, destination, equipment, curr
 
       {loading ? (
         <div style={{ height: '120px', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '12px', color: 'var(--text-secondary)' }}>Cargando…</div>
-      ) : !hayA && !hayB ? (
+      ) : !hayA && !hayB && !hayO ? (
         <div style={{ padding: '28px 12px', textAlign: 'center', fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.6 }}>
           Esta ruta todavía no tiene historial suficiente en {anio} ni en {anio - 1}. El mercado de un mes se
           publica cuando hay al menos 3 tarifas de carriers que cubran ese mes. La gráfica se llena sola
@@ -153,6 +192,7 @@ export default function MercadoSerieChart({ origin, destination, equipment, curr
                   ? <>mediana <strong style={{ color: 'var(--text-primary)' }}>{money(hp.b.med, cur)}</strong> ({hp.b.puntos} datos)</>
                   : 'sin datos suficientes'}
                 {delta != null && <> · <strong style={{ color: 'var(--text-primary)' }}>{delta >= 0 ? '+' : '−'}{Math.abs(delta).toFixed(1)}%</strong> vs {anio - 1}</>}
+                {hp.o && <> · tu mejor costo <strong style={{ color: 'var(--text-primary)' }}>{money(hp.o.med, cur)}</strong>{deltaO != null && <> ({deltaO >= 0 ? '+' : '−'}{Math.abs(deltaO).toFixed(1)}% vs mediana)</>}</>}
               </span>
             )}
           </div>
@@ -182,6 +222,12 @@ export default function MercadoSerieChart({ origin, destination, equipment, curr
               <g key={'l' + k}>
                 {seg.length > 1 && <path d={linea(seg)} fill="none" stroke={COLOR_A} strokeWidth="2.5" strokeLinejoin="round" />}
                 {seg.map(p => <circle key={p.i} cx={x(p.i)} cy={y(p.v.med)} r="3.5" fill={COLOR_A} />)}
+              </g>
+            ))}
+            {tramos(O).map((seg, k) => (
+              <g key={'o' + k}>
+                {seg.length > 1 && <path d={linea(seg)} fill="none" stroke={COLOR_O} strokeWidth="2" strokeLinejoin="round" />}
+                {seg.map(p => <circle key={p.i} cx={x(p.i)} cy={y(p.v.med)} r="3" fill={COLOR_O} />)}
               </g>
             ))}
             {hover != null && <line x1={x(hover)} x2={x(hover)} y1={PT} y2={H - PB} stroke="var(--text-secondary)" strokeWidth="1" strokeDasharray="2 3" opacity="0.5" />}

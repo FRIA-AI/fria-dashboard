@@ -337,6 +337,7 @@ export default function MarketIntelligencePage({ user }) {
           destination={selected.destination_city}
           equipment={selected.equipment_type}
           currency={selected.currency}
+          tenantId={user?.tenantId}
         />
       )}
 
