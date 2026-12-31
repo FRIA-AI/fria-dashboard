@@ -3,6 +3,7 @@ import { supabase } from '../supabaseClient';
 import { cityLabel } from '../lib/cityLabels';
 import { fmtMarket } from '../lib/frai';
 import { fmtFecha, costoNota } from '../lib/costos';
+import MercadoSerieChart from '../components/MercadoSerieChart';
 import {
   SourcesBadge, MarketStatCard, RangePositionBar, OptionsVsMedianBars, Phase2Frame,
 } from '../components/FraiWidgets';
@@ -330,18 +331,20 @@ export default function MarketIntelligencePage({ user }) {
         </Card>
       )}
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'var(--grid-2col)', gap: '16px' }}>
-        <Phase2Frame title="Tendencia semanal" reason="8 semanas de historial">
-          <div style={{ height: '120px', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '12px', color: 'var(--text-secondary)' }}>
-            Gráfica de mediana semanal — disponible cuando existan varias corridas.
-          </div>
-        </Phase2Frame>
-        <Phase2Frame title="Dónde se concentra el mercado" reason="backend nuevo">
-          <div style={{ height: '120px', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '12px', color: 'var(--text-secondary)' }}>
-            Histograma de distribución — requiere guardar los datos individuales, no solo el resumen.
-          </div>
-        </Phase2Frame>
-      </div>
+      {selected && (
+        <MercadoSerieChart
+          origin={selected.origin_city}
+          destination={selected.destination_city}
+          equipment={selected.equipment_type}
+          currency={selected.currency}
+        />
+      )}
+
+      <Phase2Frame title="Dónde se concentra el mercado" reason="backend nuevo">
+        <div style={{ height: '120px', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '12px', color: 'var(--text-secondary)' }}>
+          Histograma de distribución — requiere guardar los datos individuales, no solo el resumen.
+        </div>
+      </Phase2Frame>
 
       <div style={{ borderRadius: 'var(--radius-lg)', border: '1px solid var(--border-card)', overflow: 'hidden' }}>
         <div style={{ overflowX: 'auto' }}>
