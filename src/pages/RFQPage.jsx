@@ -54,8 +54,9 @@ async function fetchNormalizedQuote(rfqId) {
 // que usara Chat, Home, Historial e Inteligencia de Mercado). Reglas:
 //  - clave por ciudad (no por estado), una tarifa por carrier y moneda (la mas barata);
 //  - solo tarifas activas y dentro de su vigencia; spot vale 30 dias si no trae vigencia;
-//  - el sentido contrario cuenta SOLO para portacontenedores desde/hacia
-//    Manzanillo, Veracruz, Altamira y Lazaro Cardenas;
+//  - el sentido contrario cuenta SOLO para portacontenedores desde/hacia Manzanillo,
+//    Veracruz, Altamira y Lazaro Cardenas, y para tarifas de aeropuerto (ida y vuelta);
+//    en el resto solo se muestra como referencia;
 //  - una cotizacion anterior (precio de venta) NUNCA es un costo.
 async function fetchComparison(quoteId, tenantId, originCity, destinationCity, equipmentType) {
   console.log('[FRIA] Buscando comparativa para:', { quoteId, tenantId, originCity, destinationCity, equipmentType });
@@ -76,7 +77,7 @@ async function fetchComparison(quoteId, tenantId, originCity, destinationCity, e
   const result = (data || []).map(r => {
     const esSpot = r.tipo === 'spot';
     const esReferencia = r.estado === 'referencia';
-    const sentido = r.sentido === 'reverso' ? ' · tarifa del sentido contrario (portacontenedores)' : '';
+    const sentido = r.sentido === 'reverso' ? ' · tarifa de ida y vuelta (sentido contrario)' : '';
     const tipoTxt = esSpot ? 'Spot' : 'Tarifario';
     const detail = esReferencia
       ? `Última tarifa (${tipoTxt.toLowerCase()}) · venció ${fmtFecha(r.hasta)}${sentido}`
